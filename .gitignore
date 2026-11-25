@@ -1,0 +1,10 @@
+/target
+
+# 构建产物
+*.exe
+*.pdb
+*.ilk
+*.exp
+
+# 本地素材
+*.bmp

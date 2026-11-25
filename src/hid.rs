@@ -1,0 +1,240 @@
+// HID 枚举与同步式「写命令 / 收应答」事务。
+use crate::ffi::*;
+use std::ffi::c_void;
+use std::ptr;
+
+pub struct HidPath {
+    pub path: Vec<u16>,
+    pub vid: u16,
+    pub pid: u16,
+    pub usage_page: u16,
+    pub usage: u16,
+    pub in_len: u16,
+}
+
+fn open_path(path: &[u16], access: u32, flags: u32) -> HANDLE {
+    unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            flags,
+            ptr::null_mut(),
+        )
+    }
+}
+
+fn query_caps(path: &[u16]) -> Option<(u16, u16, u16)> {
+    let h = open_path(path, 0, 0);
+    if h == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    unsafe {
+        let mut caps: HIDP_CAPS = std::mem::zeroed();
+        let mut pp: *mut c_void = ptr::null_mut();
+        let ok = HidD_GetPreparsedData(h, &mut pp) != 0 && HidP_GetCaps(pp, &mut caps) >= 0;
+        if !pp.is_null() {
+            HidD_FreePreparsedData(pp);
+        }
+        CloseHandle(h);
+        if ok {
+            Some((caps.UsagePage, caps.Usage, caps.InputReportByteLength))
+        } else {
+            None
+        }
+    }
+}
+
+pub fn enumerate() -> Vec<HidPath> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut guid: GUID = std::mem::zeroed();
+        HidD_GetHidGuid(&mut guid);
+        let set = SetupDiGetClassDevsW(&guid, ptr::null(), ptr::null_mut(), DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+        if set == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut buf = vec![0u8; 2048];
+        let mut idx = 0u32;
+        loop {
+            let mut did: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
+            did.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+            if SetupDiEnumDeviceInterfaces(set, ptr::null_mut(), &guid, idx, &mut did) == 0 {
+                break;
+            }
+            idx += 1;
+            let cb = if std::mem::size_of::<usize>() == 8 { 8u32 } else { 6u32 };
+            ptr::write_unaligned(buf.as_mut_ptr() as *mut u32, cb);
+            let mut needed = 0u32;
+            if SetupDiGetDeviceInterfaceDetailW(
+                set,
+                &mut did,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() as u32,
+                &mut needed,
+                ptr::null_mut(),
+            ) == 0
+            {
+                continue;
+            }
+            // 路径紧跟 cbSize 之后（偏移 4）
+            let p = buf[4..].as_ptr() as *const u16;
+            let mut len = 0usize;
+            while len * 2 < 2044 && *p.add(len) != 0 {
+                len += 1;
+            }
+            let mut path: Vec<u16> = std::slice::from_raw_parts(p, len).to_vec();
+            path.push(0); // 必须补上结尾 0
+
+            let h = open_path(&path, 0, 0);
+            if h == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            let mut attrs: HIDD_ATTRIBUTES = std::mem::zeroed();
+            attrs.Size = std::mem::size_of::<HIDD_ATTRIBUTES>() as u32;
+            let ok = HidD_GetAttributes(h, &mut attrs) != 0;
+            CloseHandle(h);
+            if !ok {
+                continue;
+            }
+            let (page, usage, in_len) = query_caps(&path).unwrap_or((0, 0, 0));
+            out.push(HidPath {
+                path: path.clone(),
+                vid: attrs.VendorID,
+                pid: attrs.ProductID,
+                usage_page: page,
+                usage,
+                in_len,
+            });
+        }
+        SetupDiDestroyDeviceInfoList(set);
+    }
+    out
+}
+
+/// 发送一帧命令并等待符合预期的应答。
+/// 键盘休眠时首帧常被丢弃，因此在 deadline_ms 窗口内周期性重发。
+pub fn exchange(path: &[u16], frame: &[u8], accept: &dyn Fn(&[u8]) -> bool, deadline_ms: u32) -> Option<Vec<u8>> {
+    unsafe {
+        let h = open_path(path, GENERIC_READ | GENERIC_WRITE, FILE_FLAG_OVERLAPPED);
+        if h == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let ev = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
+        let mut rx = vec![0u8; 256];
+        let start = GetTickCount64();
+        let mut result = None;
+
+        loop {
+            let mut ro: OVERLAPPED = std::mem::zeroed();
+            ro.hEvent = ev;
+            let rb = ReadFile(h, rx.as_mut_ptr(), rx.len() as u32, ptr::null_mut(), &mut ro);
+
+            let mut wo: OVERLAPPED = std::mem::zeroed();
+            let wev = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
+            wo.hEvent = wev;
+            WriteFile(h, frame.as_ptr(), frame.len() as u32, ptr::null_mut(), &mut wo);
+            WaitForSingleObject(wev, 300);
+            CloseHandle(wev);
+
+            let elapsed = (GetTickCount64() - start) as u32;
+            if elapsed >= deadline_ms {
+                CancelIo(h);
+                break;
+            }
+            let budget = (deadline_ms - elapsed).min(1400);
+            let w = if rb != 0 { 0 } else { WaitForSingleObject(ev, budget) };
+
+            let mut got = 0u32;
+            let mut done = false;
+            if w == 0 {
+                GetOverlappedResult(h, &mut ro, &mut got, 0);
+            } else {
+                CancelIo(h);
+                GetOverlappedResult(h, &mut ro, &mut got, 1);
+            }
+            if got > 0 {
+                let slice = &rx[..got as usize];
+                if accept(slice) {
+                    result = Some(slice.to_vec());
+                    done = true;
+                }
+            }
+            if done {
+                break;
+            }
+            Sleep(380);
+        }
+        CloseHandle(ev);
+        CloseHandle(h);
+        result
+    }
+}
+
+/// 逐步诊断一次 0x13/0x4A 事务，结果写入 trace.txt。
+pub fn diagnose(path: &[u16]) {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open("trace.txt").unwrap();
+    unsafe {
+        let h = open_path(path, GENERIC_READ | GENERIC_WRITE, FILE_FLAG_OVERLAPPED);
+        writeln!(f, "diag: handle={:?} err={}", h, GetLastError()).ok();
+        if h == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let ev = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
+        let mut rx = vec![0u8; 256];
+        for round in 0..3 {
+            let mut ro: OVERLAPPED = std::mem::zeroed();
+            ro.hEvent = ev;
+            let rr = ReadFile(h, rx.as_mut_ptr(), rx.len() as u32, ptr::null_mut(), &mut ro);
+            writeln!(f, "diag{round}: readfile={} err={}", rr, GetLastError()).ok();
+
+            let mut f20 = [0u8; 20];
+            f20[0] = 0x13;
+            f20[1] = 0x4A;
+            let mut sum: u32 = 0;
+            for b in f20.iter().take(19) {
+                sum += *b as u32;
+            }
+            f20[19] = 0x55u32.wrapping_sub(sum & 0xFF) as u8;
+            let mut wo: OVERLAPPED = std::mem::zeroed();
+            let wev = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
+            wo.hEvent = wev;
+            let wr = WriteFile(h, f20.as_ptr(), 20, ptr::null_mut(), &mut wo);
+            writeln!(f, "diag{round}: writefile={} err={} wev={}", wr, GetLastError(), WaitForSingleObject(wev, 500)).ok();
+            CloseHandle(wev);
+
+            let w1 = WaitForSingleObject(ev, 900);
+            let mut got = 0u32;
+            let ok = GetOverlappedResult(h, &mut ro, &mut got, 0);
+            writeln!(f, "diag{round}: wait={} getov={} got={} first={:02X?}", w1, ok, got, &rx[..got.min(8) as usize]).ok();
+            if got > 0 {
+                break;
+            }
+            CancelIo(h);
+        }
+        CloseHandle(ev);
+        CloseHandle(h);
+    }
+}
+
+/// 读取一次 feature report（只读，不会改动设备状态）。
+pub fn get_feature(path: &[u16], id: u8, len: usize) -> Option<Vec<u8>> {
+    unsafe {
+        let h = open_path(path, GENERIC_READ, 0);
+        if h == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        buf[0] = id;
+        let ok = HidD_GetFeature(h, buf.as_mut_ptr() as *mut c_void, len as u32);
+        CloseHandle(h);
+        if ok != 0 {
+            Some(buf)
+        } else {
+            None
+        }
+    }
+}

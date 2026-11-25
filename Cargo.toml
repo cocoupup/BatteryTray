@@ -1,0 +1,21 @@
+[package]
+name = "battery-tray"
+version = "1.0.0"
+edition = "2021"
+description = "任务栏里的键鼠电量：两块电池，一眼看清"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/boboupup0321-ai/battery-tray"
+keywords = ["battery", "keyboard", "mouse", "tray", "windows"]
+categories = ["gui", "hardware-support"]
+
+[[bin]]
+name = "BatteryTray"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

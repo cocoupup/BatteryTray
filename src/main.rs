@@ -1,0 +1,1333 @@
+#![windows_subsystem = "windows"]
+
+mod canvas;
+mod ffi;
+mod hid;
+
+use canvas::{cov, sdf_round_rect, Surface};
+use ffi::*;
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_REFRESHED: u32 = WM_APP + 2;
+
+const KB_VID: u16 = 0x3554;
+const KB_PID: u16 = 0xFA09;
+const MS_VID: u16 = 0x248A;
+const MS_PID: u16 = 0xFA02;
+
+const CARD_FG: (u8, u8, u8) = (20, 20, 20); // #141414
+
+struct DevState {
+    label: &'static str,
+    level: Option<u8>,
+    charging: bool,
+    present: bool,
+    updated: u64,
+}
+
+impl DevState {
+    const fn new(label: &'static str) -> DevState {
+        DevState { label, level: None, charging: false, present: false, updated: 0 }
+    }
+}
+
+struct Snapshot {
+    kb: DevState,
+    ms: DevState,
+}
+
+static SNAP: OnceLock<Mutex<Snapshot>> = OnceLock::new();
+static TX: OnceLock<Mutex<Option<Sender<()>>>> = OnceLock::new();
+
+static mut TRAY_HWND: HWND = ptr::null_mut();
+static mut CARD_HWND: HWND = ptr::null_mut();
+static mut ICON: HICON = ptr::null_mut();
+static mut CARD_VISIBLE: bool = false;
+static mut ICON_RECT: [i32; 4] = [0; 4];
+static mut CARD_ANCHOR: (i32, i32) = (0, 0);
+static mut MENU_OPEN: bool = false; // 右键菜单打开中，禁止弹卡片
+static mut SUPPRESS: bool = false; // 菜单关闭后，需先离开图标才恢复
+static mut DPI: f32 = 1.0;
+
+fn snap() -> &'static Mutex<Snapshot> {
+    SNAP.get_or_init(|| Mutex::new(Snapshot { kb: DevState::new("X99 V2"), ms: DevState::new("G04") }))
+}
+
+// ---------------- 设备读数 ----------------
+
+fn percent_from_mv(mv: i32) -> u8 {
+    const MV: [i32; 9] = [4200, 4100, 4000, 3900, 3800, 3700, 3500, 3400, 3200];
+    const PCT: [u8; 9] = [100, 90, 80, 70, 60, 50, 40, 30, 20];
+    for i in 0..MV.len() {
+        if mv >= MV[i] {
+            return PCT[i];
+        }
+    }
+    10
+}
+
+fn read_keyboard(path: &[u16]) -> Option<(u8, bool)> {
+    let mut f = [0u8; 20];
+    f[0] = 0x13;
+    f[1] = 0x4A;
+    let mut sum: u32 = 0;
+    for b in f.iter().take(19) {
+        sum += *b as u32;
+    }
+    f[19] = 0x55u32.wrapping_sub(sum & 0xFF) as u8;
+    let r = hid::exchange(path, &f, &|b: &[u8]| b.len() >= 7 && b[0] == 0x13 && (b[1] & 0x7F) == 0x4A, 4200)?;
+    let level = r[5];
+    if level == 0 || level > 100 {
+        return None;
+    }
+    Some((level, (r[6] & 0xF0) != 0))
+}
+
+fn read_mouse(path: &[u16]) -> Option<(u8, bool)> {
+    let mut f = [0u8; 33];
+    f[0] = 0x05;
+    f[1] = 0x24;
+    f[2] = 0xFA;
+    f[3] = 0x48;
+    let r = hid::exchange(path, &f, &|b: &[u8]| b.len() >= 7 && b[0] == 0x05 && b[2] == 0xFA && b[3] == 0x48, 3000)?;
+    let raw = r[4] as i32 | ((r[5] as i32) << 8);
+    if raw == 0 {
+        return None; // 接收器在、鼠标休眠
+    }
+    let mv = raw * 990 / 240;
+    Some((percent_from_mv(mv), r[6] != 0))
+}
+
+
+
+
+/// 向键盘接收器发送指定命令并打印原始应答（只读命令，如 0x05 型号码）。
+fn kb_cmd(cmd: u8) {
+    let mut out = String::new();
+    let devices = hid::enumerate();
+    match devices
+        .iter()
+        .find(|d| d.vid == KB_VID && d.pid == KB_PID && d.usage_page == 0xFF02 && d.in_len == 20)
+    {
+        Some(d) => {
+            for round in 0..3 {
+                let mut f = [0u8; 20];
+                f[0] = 0x13;
+                f[1] = cmd;
+                let mut sum: u32 = 0;
+                for b in f.iter().take(19) {
+                    sum += *b as u32;
+                }
+                f[19] = 0x55u32.wrapping_sub(sum & 0xFF) as u8;
+                match hid::exchange(&d.path, &f, &|_: &[u8]| true, 900) {
+                    Some(v) => out.push_str(&format!("cmd {:02X} round {}: {:02X?}
+", cmd, round, &v[..])),
+                    None => out.push_str(&format!("cmd {:02X} round {}: timeout
+", cmd, round)),
+                }
+                thread::sleep(std::time::Duration::from_millis(600));
+            }
+        }
+        None => out.push_str("no keyboard path
+"),
+    }
+    let _ = std::fs::write("kbcmd.txt", out);
+}
+
+/// 扫描 feature report，寻找比 0x4A 更细的电量数据（只读）。
+fn kb_feat() {
+    let mut out = String::new();
+    for d in hid::enumerate().iter().filter(|d| d.vid == KB_VID && d.pid == KB_PID) {
+        out.push_str(&format!("
+== page={:04X} usage={:04X} in={}
+", d.usage_page, d.usage, d.in_len));
+        for id in 0u8..0x20 {
+            if let Some(v) = hid::get_feature(&d.path, id, 24) {
+                if v.iter().skip(1).any(|x| *x != 0) {
+                    out.push_str(&format!("  id {:02X}: {:02X?}
+", id, &v[..]));
+                }
+            }
+        }
+    }
+    let _ = std::fs::write("kbfeat.txt", out);
+}
+
+/// 连续读取键盘原始应答，用于核对电量字段是否可信。
+fn kb_raw() {
+    let mut out = String::new();
+    for round in 0..8 {
+        let devices = hid::enumerate();
+        match devices
+            .iter()
+            .find(|d| d.vid == KB_VID && d.pid == KB_PID && d.usage_page == 0xFF02 && d.in_len == 20)
+        {
+            Some(d) => {
+                let mut f = [0u8; 20];
+                f[0] = 0x13;
+                f[1] = 0x4A;
+                let mut sum: u32 = 0;
+                for b in f.iter().take(19) {
+                    sum += *b as u32;
+                }
+                f[19] = 0x55u32.wrapping_sub(sum & 0xFF) as u8;
+                let t0 = unsafe { GetTickCount64() };
+                let r = hid::exchange(&d.path, &f, &|_: &[u8]| true, 4200);
+                let ms = unsafe { GetTickCount64() } - t0;
+                match r {
+                    Some(v) => {
+                        let n = v.len().min(24);
+                        out.push_str(&format!("round {round} {ms}ms len={} {:02X?}
+", v.len(), &v[..n]));
+                    }
+                    None => out.push_str(&format!("round {round} {ms}ms timeout
+")),
+                }
+            }
+            None => out.push_str("no keyboard path
+"),
+        }
+        thread::sleep(std::time::Duration::from_millis(900));
+    }
+    let _ = std::fs::write("kbraw.txt", out);
+}
+
+fn refresh_once() {
+    let devices = hid::enumerate();
+    let now = unsafe { GetTickCount64() };
+
+    let kb_path = devices
+        .iter()
+        .find(|d| d.vid == KB_VID && d.pid == KB_PID && d.usage_page == 0xFF02 && d.in_len == 20)
+        .map(|d| d.path.clone());
+    let ms_path = devices
+        .iter()
+        .find(|d| d.vid == MS_VID && d.pid == MS_PID && d.usage_page == 0x0001 && d.usage == 0 && d.in_len == 33)
+        .map(|d| d.path.clone());
+
+    let kb_res = kb_path.as_deref().and_then(read_keyboard);
+    let ms_res = ms_path.as_deref().and_then(read_mouse);
+
+    if let Ok(mut s) = snap().lock() {
+        s.kb.present = kb_path.is_some();
+        if let Some((lvl, chg)) = kb_res {
+            s.kb.level = Some(lvl);
+            s.kb.charging = chg;
+            s.kb.updated = now;
+        } else if kb_path.is_none() {
+            s.kb.level = None;
+        }
+        s.ms.present = ms_path.is_some();
+        if let Some((lvl, chg)) = ms_res {
+            s.ms.level = Some(lvl);
+            s.ms.charging = chg;
+            s.ms.updated = now;
+        } else if ms_path.is_none() {
+            s.ms.level = None;
+        }
+    }
+}
+
+
+// ---------------- 读写上次结果 ----------------
+
+fn state_path() -> std::path::PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+    let dir = std::path::PathBuf::from(base).join("BatteryTray");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("last.txt")
+}
+
+fn save_state() {
+    let s = snap().lock().unwrap();
+    let fmt = |d: &DevState| match d.level {
+        Some(l) => format!("{}|{}|{}", l, d.charging as u8, d.updated),
+        None => "-".to_string(),
+    };
+    let _ = std::fs::write(state_path(), format!("{}
+{}
+", fmt(&s.kb), fmt(&s.ms)));
+}
+
+fn load_state() {
+    let text = std::fs::read_to_string(state_path()).unwrap_or_default();
+    let parts: Vec<&str> = text.lines().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let mut s = snap().lock().unwrap();
+    let mut parsed: [(Option<u8>, bool, u64); 2] = [(None, false, 0), (None, false, 0)];
+    for i in 0..2 {
+        let f: Vec<&str> = parts[i].split('|').collect();
+        if f.len() == 3 && f[0] != "-" {
+            if let (Ok(l), Ok(c), Ok(t)) = (f[0].parse::<u8>(), f[1].parse::<u8>(), f[2].parse::<u64>()) {
+                parsed[i] = (Some(l), c != 0, t);
+            }
+        }
+    }
+    if let Some(l) = parsed[0].0 {
+        s.kb.level = Some(l);
+        s.kb.charging = parsed[0].1;
+        s.kb.updated = parsed[0].2;
+    }
+    if let Some(l) = parsed[1].0 {
+        s.ms.level = Some(l);
+        s.ms.charging = parsed[1].1;
+        s.ms.updated = parsed[1].2;
+    }
+}
+
+// ---------------- 调试输出 ----------------
+
+fn write_bmp(path: &str, bg: (u8, u8, u8), surf: &Surface, scale: i32) {
+    let w = surf.w * scale;
+    let h = surf.h * scale;
+    let row = ((w * 3 + 3) / 4) * 4;
+    let mut data = vec![0u8; (row * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let p = surf.px[((y / scale) * surf.w + (x / scale)) as usize];
+            let a = ((p >> 24) & 0xFF) as f32 / 255.0;
+            let r = ((p >> 16) & 0xFF) as f32;
+            let g = ((p >> 8) & 0xFF) as f32;
+            let b = (p & 0xFF) as f32;
+            let cr = (r * a + bg.0 as f32 * (1.0 - a)) as u8;
+            let cg = (g * a + bg.1 as f32 * (1.0 - a)) as u8;
+            let cb = (b * a + bg.2 as f32 * (1.0 - a)) as u8;
+            let o = (h - 1 - y) * row + x * 3;
+            data[o as usize] = cb;
+            data[o as usize + 1] = cg;
+            data[o as usize + 2] = cr;
+        }
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"BM");
+    let size = 54 + data.len() as u32;
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(&data);
+    let _ = std::fs::write(path, out);
+}
+
+fn trace(m: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("trace.txt") {
+        let _ = writeln!(f, "{}", m);
+    }
+}
+
+fn debug_dump() {
+    let _ = std::fs::write("trace.txt", "");
+    trace("start");
+    let mut txt = String::new();
+    for d in hid::enumerate() {
+        txt.push_str(&format!(
+            "{:04X}:{:04X} page={:04X} usage={:04X} in={} {}\n",
+            d.vid,
+            d.pid,
+            d.usage_page,
+            d.usage,
+            d.in_len,
+            String::from_utf16_lossy(&d.path[..d.path.len().min(90)])
+        ));
+    }
+    trace(&format!("enumerated {}", txt.len()));
+    // 键盘事务逐步诊断
+    if let Some(kb) = hid::enumerate().iter().find(|d| d.vid == KB_VID && d.pid == KB_PID && d.usage_page == 0xFF02) {
+        hid::diagnose(&kb.path);
+    }
+    refresh_once();
+    trace("refreshed");
+    {
+        trace("locking snap");
+        let s = snap().lock().unwrap();
+        trace("locked snap");
+        txt.push_str(&format!(
+            "KB present={} level={:?} chg={} | MS present={} level={:?} chg={}\n",
+            s.kb.present, s.kb.level, s.kb.charging, s.ms.present, s.ms.level, s.ms.charging
+        ));
+    }
+    trace(&format!("face={:?}", String::from_utf16_lossy(face_wide())));
+    trace("card building");
+    let geo = measure_card_with(vec!["X99 V2  100%".to_string(), "G04  80%".to_string()]);
+    let bd = synthetic_backdrop(geo.w, geo.h);
+    let m = 0;
+    let card = build_card_at(&geo, &bd, m);
+    write_bmp("card_debug.bmp", (250, 250, 252), &card, 3);
+    write_bmp("card_1x.bmp", (250, 250, 252), &card, 1);
+    trace("card written");
+    let (kb, ms) = {
+        let s = snap().lock().unwrap();
+        (
+            s.kb.level.or(Some(100)),
+            s.ms.level.or(Some(80)),
+        )
+    };
+    let icon_surf = icon_surface(kb, ms);
+    write_bmp("icon_debug.bmp", (236, 240, 246), &icon_surf, 12);
+    trace("icon written");
+    let _ = std::fs::write("probe_debug.txt", txt);
+}
+
+// ---------------- 图标 ----------------
+
+fn taskbar_is_light() -> bool {
+    unsafe {
+        let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        let mut key: usize = 0;
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != ERROR_SUCCESS {
+            return true;
+        }
+        let name = wide("SystemUsesLightTheme");
+        let mut val: u32 = 1;
+        let mut size: u32 = 4;
+        let mut ty: u32 = 0;
+        let rc = RegQueryValueExW(key, name.as_ptr(), ptr::null_mut(), &mut ty, &mut val as *mut u32 as *mut u8, &mut size);
+        RegCloseKey(key);
+        if rc == ERROR_SUCCESS {
+            val != 0
+        } else {
+            true
+        }
+    }
+}
+
+fn battery_glyph(c: &mut Surface, x: f32, y: f32, w: f32, h: f32, level: Option<u8>, base: (u8, u8, u8), fill: (u8, u8, u8)) {
+    let r = h * 0.28;
+    c.fill_round_rect(x, y, w, h, r, base, 1.0, f32::MAX);
+    if let Some(lv) = level {
+        let inner_x = x + h * 0.13;
+        let inner_w = w - h * 0.26;
+        let px = inner_x + inner_w * (lv as f32 / 100.0);
+        c.fill_round_rect(x + h * 0.055, y + h * 0.055, w - h * 0.11, h - h * 0.11, r * 0.75, fill, 1.0, px);
+    }
+}
+
+fn icon_surface(level_kb: Option<u8>, level_ms: Option<u8>) -> Surface {
+    unsafe {
+        let size = GetSystemMetrics(SM_CXSMICON).max(16) as f32;
+        let light = taskbar_is_light();
+        let (base, fill) = if light { ((176, 176, 176), (20, 20, 20)) } else { ((96, 96, 96), (242, 242, 242)) };
+
+        // 以 4 倍尺寸绘制后降采样，得到干净的 16px 图标
+        let ss = 4.0;
+        let mut c = Surface::new((size * ss) as i32, (size * ss) as i32);
+
+        // 先在最终像素栅格上取整数坐标，再放大 ss 倍绘制 → 16px 下边缘干净
+        let n = size;
+        let body_w = (n * 0.72).round();
+        let body_h = (n * 0.30).round().max(4.0);
+        let nub_w = (n * 0.11).round().max(2.0);
+        let nub_h = (body_h * 0.45).round().max(2.0);
+        let gap = (n * 0.12).round().max(1.0);
+        let total_h = body_h * 2.0 + gap;
+        let x0 = ((n - (body_w + nub_w)) / 2.0).round() * ss;
+        let y0 = ((n - total_h) / 2.0).round() * ss;
+        let (bw, bh, nw, nh, gp) = (body_w * ss, body_h * ss, nub_w * ss, nub_h * ss, gap * ss);
+
+        for (i, level) in [level_kb, level_ms].iter().enumerate() {
+            let y = y0 + i as f32 * (bh + gp);
+            battery_glyph(&mut c, x0, y, bw, bh, *level, base, fill);
+            c.fill_round_rect(x0 + bw - ss * 0.5, y + (bh - nh) / 2.0, nw + ss * 0.5, nh, nh * 0.35, base, 1.0, f32::MAX);
+        }
+
+        let mut small = Surface::new(size as i32, size as i32);
+        let k = (ss * ss) as u32;
+        for y in 0..small.h {
+            for x in 0..small.w {
+                let (mut a, mut r, mut g, mut b) = (0u32, 0u32, 0u32, 0u32);
+                for dy in 0..ss as i32 {
+                    for dx in 0..ss as i32 {
+                        let p = c.px[((y * ss as i32 + dy) * c.w + (x * ss as i32 + dx)) as usize];
+                        let pa = (p >> 24) & 0xFF;
+                        a += pa;
+                        r += ((p >> 16) & 0xFF) * pa;
+                        g += ((p >> 8) & 0xFF) * pa;
+                        b += (p & 0xFF) * pa;
+                    }
+                }
+                let alpha = (a / k) as u32;
+                let (rr, gg, bb) = if a > 0 { (r / a, g / a, b / a) } else { (0, 0, 0) };
+                small.px[(y * small.w + x) as usize] = alpha << 24 | rr << 16 | gg << 8 | bb;
+            }
+        }
+        small
+    }
+}
+
+fn build_icon(level_kb: Option<u8>, level_ms: Option<u8>) -> HICON {
+    let c = icon_surface(level_kb, level_ms);
+    c.to_icon()
+}
+
+static mut WM_TASKBAR_CREATED: u32 = 0;
+
+fn add_tray() {
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = TRAY_HWND;
+        nid.uID = 1;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = if ICON.is_null() { build_icon(None, None) } else { ICON };
+        Shell_NotifyIconW(NIM_ADD, &mut nid);
+        nid.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &mut nid);
+    }
+}
+
+fn refresh_icon_rect() {
+    unsafe {
+        let mut id: NOTIFYICONIDENTIFIER = std::mem::zeroed();
+        id.cbSize = std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32;
+        id.hWnd = TRAY_HWND;
+        id.uID = 1;
+        let mut r: RECT = std::mem::zeroed();
+        if Shell_NotifyIconGetRect(&id, &mut r) == 0 {
+            ICON_RECT = [r.left, r.top, r.right, r.bottom];
+        }
+    }
+}
+
+fn cursor_in_icon() -> bool {
+    unsafe {
+        if ICON_RECT[2] <= ICON_RECT[0] {
+            return false;
+        }
+        let mut p = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut p);
+        p.x >= ICON_RECT[0] && p.x < ICON_RECT[2] && p.y >= ICON_RECT[1] && p.y < ICON_RECT[3]
+    }
+}
+
+fn update_tray() {
+    unsafe {
+        let s = snap().lock().unwrap();
+        let icon = build_icon(if s.kb.present { s.kb.level } else { None }, if s.ms.present { s.ms.level } else { None });
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = TRAY_HWND;
+        nid.uID = 1;
+        nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = icon;
+        if !ICON.is_null() {
+            DestroyIcon(ICON);
+        }
+        ICON = icon;
+        Shell_NotifyIconW(NIM_MODIFY, &mut nid);
+    }
+}
+
+// ---------------- 悬浮卡片 ----------------
+
+fn line_text(d: &DevState) -> String {
+    let pct = match d.level {
+        Some(l) => format!("{}%", l),
+        None => "—".to_string(),
+    };
+    format!("{}  {}", d.label, pct)
+}
+
+// ---------------- 字体 ----------------
+
+/// GDI 对不存在的字体名会静默替换成默认字体，因此必须回读实际选中的字体名。
+fn face_available(name: &str) -> bool {
+    unsafe {
+        let w = wide(name);
+        let f = CreateFontW(-20, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, w.as_ptr());
+        if f.is_null() {
+            return false;
+        }
+        let screen = GetDC(ptr::null_mut());
+        let mem = CreateCompatibleDC(screen);
+        let old = SelectObject(mem, f as HGDIOBJ);
+        let mut buf = vec![0u16; 64];
+        let n = GetTextFaceW(mem, 64, buf.as_mut_ptr());
+        SelectObject(mem, old);
+        DeleteObject(f as HGDIOBJ);
+        DeleteDC(mem);
+        ReleaseDC(ptr::null_mut(), screen);
+        if n <= 0 {
+            return false;
+        }
+        let actual = String::from_utf16_lossy(&buf[..(n as usize).saturating_sub(1)]);
+        actual.eq_ignore_ascii_case(name)
+    }
+}
+
+static FONT_FACE: OnceLock<Vec<u16>> = OnceLock::new();
+
+fn face_wide() -> &'static [u16] {
+    FONT_FACE.get_or_init(|| {
+        for c in ["Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI"] {
+            if face_available(c) {
+                return wide(c);
+            }
+        }
+        wide("Segoe UI")
+    })
+}
+
+// ---------------- 提示卡片（毛玻璃） ----------------
+
+const TEXT_SS: i32 = 4; // 文字超采样倍数
+const CARD_TINT: (f32, f32, f32) = (248.0, 246.0, 243.0); // 白玻璃
+const CARD_TINT_MIX: f32 = 0.80;
+
+struct CardGeo {
+    w: i32,
+    h: i32,
+    radius: f32,
+    pad_x: i32,
+    pad_y: i32,
+    lh: i32,
+    text_h: i32,
+    font_px: i32,
+    lines: Vec<String>,
+}
+
+fn measure_card() -> CardGeo {
+    let lines = {
+        let s = snap().lock().unwrap();
+        vec![line_text(&s.kb), line_text(&s.ms)]
+    };
+    measure_card_with(lines)
+}
+
+fn measure_card_with(lines: Vec<String>) -> CardGeo {
+    unsafe {
+        let font_px = (15.0 * DPI).round().max(11.0) as i32;
+        // 用实际渲染字体量宽度，避免字宽差异导致截断
+        let font = make_font_q(font_px, CLEARTYPE_QUALITY);
+        let screen = GetDC(ptr::null_mut());
+        let mem = CreateCompatibleDC(screen);
+        let old = SelectObject(mem, font as HGDIOBJ);
+        let (mut max_w, mut text_h) = (0i32, 0i32);
+        for l in &lines {
+            let wl = wide(l);
+            let mut sz = SIZE { cx: 0, cy: 0 };
+            GetTextExtentPoint32W(mem, wl.as_ptr(), wl.len() as i32 - 1, &mut sz);
+            max_w = max_w.max(sz.cx);
+            text_h = text_h.max(sz.cy);
+        }
+        SelectObject(mem, old);
+        DeleteObject(font as HGDIOBJ);
+        DeleteDC(mem);
+        ReleaseDC(ptr::null_mut(), screen);
+
+        let pad_x = (font_px as f32 * 0.78).round() as i32;
+        let pad_y = (font_px as f32 * 0.60).round() as i32;
+        let lh = (font_px as f32 * 1.42).round() as i32;
+        CardGeo {
+            w: max_w + pad_x * 2,
+            h: pad_y * 2 + lh * lines.len() as i32,
+            radius: (font_px as f32 * 0.50).round(),
+            pad_x,
+            pad_y,
+            lh,
+            text_h,
+            font_px,
+            lines,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Backdrop {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    sw: i32,
+    sh: i32,
+    px: Vec<(f32, f32, f32)>,
+    t: u64,
+}
+
+impl Backdrop {
+    fn sample(&self, fx: f32, fy: f32) -> (f32, f32, f32) {
+        let sc = self.w as f32 / self.sw as f32;
+        let u = (fx / sc - 0.5).clamp(0.0, (self.sw - 1) as f32);
+        let v = (fy / sc - 0.5).clamp(0.0, (self.sh - 1) as f32);
+        let x0 = u.floor() as i32;
+        let y0 = v.floor() as i32;
+        let x1 = (x0 + 1).min(self.sw - 1);
+        let y1 = (y0 + 1).min(self.sh - 1);
+        let tx = u - x0 as f32;
+        let ty = v - y0 as f32;
+        let p = |x: i32, y: i32| self.px[(y * self.sw + x) as usize];
+        let (a, b, c, d) = (p(x0, y0), p(x1, y0), p(x0, y1), p(x1, y1));
+        let l = |m: f32, n: f32, t: f32| m + (n - m) * t;
+        (
+            l(l(a.0, b.0, tx), l(c.0, d.0, tx), ty),
+            l(l(a.1, b.1, tx), l(c.1, d.1, tx), ty),
+            l(l(a.2, b.2, tx), l(c.2, d.2, tx), ty),
+        )
+    }
+}
+
+fn box_blur(img: &mut [(f32, f32, f32)], w: i32, h: i32, r: i32) {
+    if r <= 0 || w <= 1 || h <= 1 {
+        return;
+    }
+    let mut tmp = img.to_vec();
+    for y in 0..h {
+        for x in 0..w {
+            let (mut sr, mut sg, mut sb, mut n) = (0f32, 0f32, 0f32, 0f32);
+            for k in -r..=r {
+                let sx = (x + k).clamp(0, w - 1);
+                let p = img[(y * w + sx) as usize];
+                sr += p.0;
+                sg += p.1;
+                sb += p.2;
+                n += 1.0;
+            }
+            tmp[(y * w + x) as usize] = (sr / n, sg / n, sb / n);
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let (mut sr, mut sg, mut sb, mut n) = (0f32, 0f32, 0f32, 0f32);
+            for k in -r..=r {
+                let sy = (y + k).clamp(0, h - 1);
+                let p = tmp[(sy * w + x) as usize];
+                sr += p.0;
+                sg += p.1;
+                sb += p.2;
+                n += 1.0;
+            }
+            img[(y * w + x) as usize] = (sr / n, sg / n, sb / n);
+        }
+    }
+}
+
+/// 抓取卡片背后的画面：降采样 + 多次盒式模糊 → 磨砂底。
+fn capture_backdrop(x: i32, y: i32, w: i32, h: i32) -> Backdrop {
+    const SC: i32 = 4;
+    let sw = (w + SC - 1) / SC;
+    let sh = (h + SC - 1) / SC;
+    let full = canvas::grab(x, y, w, h);
+    let mut px = vec![(0f32, 0f32, 0f32); (sw * sh) as usize];
+    for sy in 0..sh {
+        for sx in 0..sw {
+            let (mut r, mut g, mut b, mut n) = (0f32, 0f32, 0f32, 0f32);
+            for dy in 0..SC {
+                for dx in 0..SC {
+                    let px_x = (sx * SC + dx).min(w - 1);
+                    let px_y = (sy * SC + dy).min(h - 1);
+                    let p = full[(px_y * w + px_x) as usize];
+                    r += ((p >> 16) & 0xFF) as f32;
+                    g += ((p >> 8) & 0xFF) as f32;
+                    b += (p & 0xFF) as f32;
+                    n += 1.0;
+                }
+            }
+            px[(sy * sw + sx) as usize] = (r / n, g / n, b / n);
+        }
+    }
+    for _ in 0..3 {
+        box_blur(&mut px, sw, sh, 2);
+    }
+    let t = unsafe { GetTickCount64() };
+    Backdrop { x, y, w, h, sw, sh, px, t }
+}
+
+/// 预览用：伪造一张柔和渐变背景，便于观察玻璃质感。
+fn synthetic_backdrop(w: i32, h: i32) -> Backdrop {
+    let sc = 4;
+    let sw = w / sc + 2;
+    let sh = h / sc + 2;
+    let mut px = Vec::with_capacity((sw * sh) as usize);
+    for y in 0..sh {
+        for x in 0..sw {
+            let u = x as f32 / sw as f32;
+            let v = y as f32 / sh as f32;
+            px.push((
+                96.0 + 118.0 * u + 22.0 * v,
+                120.0 + 92.0 * v + 16.0 * u,
+                168.0 - 58.0 * v + 12.0 * u,
+            ));
+        }
+    }
+    for _ in 0..3 {
+        box_blur(&mut px, sw, sh, 2);
+    }
+    Backdrop { x: 0, y: 0, w, h, sw, sh, px, t: 0 }
+}
+
+static mut BACKDROP: Option<Backdrop> = None;
+
+#[allow(static_mut_refs)]
+fn backdrop_for(x: i32, y: i32, w: i32, h: i32) -> Backdrop {
+    unsafe {
+        let now = GetTickCount64();
+        if let Some(b) = BACKDROP.as_ref() {
+            if b.x == x && b.y == y && b.w == w && b.h == h && now.saturating_sub(b.t) < 1200 {
+                return b.clone();
+            }
+        }
+        // 先藏起自己再抓屏，否则会把卡片本身拍进去
+        if CARD_VISIBLE {
+            ShowWindow(CARD_HWND, SW_HIDE);
+            CARD_VISIBLE = false;
+            DwmFlush();
+        }
+        let b = capture_backdrop(x, y, w, h);
+        BACKDROP = Some(b.clone());
+        b
+    }
+}
+
+#[inline]
+fn band(d: f32, t: f32) -> f32 {
+    cov(d) * (1.0 - cov(d + t))
+}
+
+#[inline]
+fn u8c(v: f32) -> u8 {
+    v.clamp(0.0, 255.0).round() as u8
+}
+
+/// 以 (geo.w, geo.h) 为可见尺寸绘制，四周额外留 m 像素放投影。
+static mut TEXT_MODE: i32 = 3; // 0=4x 超采样  1=1x 直绘  2=4x 世界变换  3=ClearType(max)  4=ClearType(avg)
+static mut TEXT_GAMMA: f32 = 1.0;
+static mut TEXT_MIX: f32 = 0.20;
+
+static mut TEXT_FACE: Option<Vec<u16>> = None; // 测试用字体覆盖
+
+#[allow(static_mut_refs)]
+fn current_face() -> Vec<u16> {
+    unsafe {
+        match TEXT_FACE.as_ref() {
+            Some(f) => f.clone(),
+            None => face_wide().to_vec(),
+        }
+    }
+}
+
+fn make_font_q(px: i32, quality: u32) -> HFONT {
+    let face = current_face();
+    unsafe {
+        CreateFontW(-px, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, quality, 0, face.as_ptr())
+    }
+}
+
+fn draw_text(dc: HDC, geo: &CardGeo, scale: i32) {
+    draw_text_q(dc, geo, scale, ANTIALIASED_QUALITY)
+}
+
+fn draw_text_q(dc: HDC, geo: &CardGeo, scale: i32, quality: u32) {
+    unsafe {
+        let f = make_font_q(geo.font_px * scale, quality);
+        let prev = SelectObject(dc, f as HGDIOBJ);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, 0x00FF_FFFF);
+        SetBkColor(dc, 0x0000_0000);
+        for (i, l) in geo.lines.iter().enumerate() {
+            let wl = wide(l);
+            let y = geo.pad_y + i as i32 * geo.lh + (geo.lh - geo.text_h) / 2;
+            TextOutW(dc, geo.pad_x * scale, y * scale, wl.as_ptr(), wl.len() as i32 - 1);
+        }
+        GdiFlush();
+        SelectObject(dc, prev);
+        DeleteObject(f as HGDIOBJ);
+    }
+}
+
+const CLEARTYPE_QUALITY: u32 = 5;
+
+fn text_mask_for(geo: &CardGeo) -> Vec<u8> {
+    let mode = unsafe { TEXT_MODE };
+    let mix = unsafe { TEXT_MIX };
+    match mode {
+        1 => canvas::text_mask_ss(geo.w, geo.h, 1, mix, |dc| draw_text(dc, geo, 1)),
+        3 | 5 => canvas::text_mask_ss(geo.w, geo.h, 1, mix, |dc| draw_text_q(dc, geo, 1, CLEARTYPE_QUALITY)),
+        4 => canvas::text_mask_ss(geo.w, geo.h, 1, 0.0, |dc| draw_text_q(dc, geo, 1, CLEARTYPE_QUALITY)),
+        2 => canvas::text_mask_ss(geo.w, geo.h, TEXT_SS, mix, |dc| unsafe {
+            // 世界变换下 GDI 不做字形微调，轮廓更均匀
+            SetGraphicsMode(dc, 2);
+            let xf = XFORM {
+                eM11: TEXT_SS as f32,
+                eM12: 0.0,
+                eM21: 0.0,
+                eM22: TEXT_SS as f32,
+                eDx: 0.0,
+                eDy: 0.0,
+            };
+            SetWorldTransform(dc, &xf);
+            draw_text(dc, geo, 1);
+            let id = XFORM { eM11: 1.0, eM12: 0.0, eM21: 0.0, eM22: 1.0, eDx: 0.0, eDy: 0.0 };
+            SetWorldTransform(dc, &id);
+        }),
+        _ => canvas::text_mask_ss(geo.w, geo.h, TEXT_SS, mix, |dc| draw_text(dc, geo, TEXT_SS)),
+    }
+}
+
+fn build_card_at(geo: &CardGeo, bd: &Backdrop, m: i32) -> Surface {
+    let (cw, ch) = (geo.w, geo.h);
+    let (w, h) = (cw + m * 2, ch + m * 2);
+    let mut s = Surface::new(w, h);
+    let r = geo.radius;
+    let cx = m as f32 + cw as f32 / 2.0;
+    let cy = m as f32 + ch as f32 / 2.0;
+    let (hw, hh) = (cw as f32 / 2.0, ch as f32 / 2.0);
+
+    // 1) 投影 + 磨砂玻璃主体
+    for y in 0..h {
+        for x in 0..w {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let d = sdf_round_rect(fx, fy, cx, cy, hw, hh, r);
+
+            let inside = cov(d);
+            if inside > 0.002 {
+                let gx = ((fx - m as f32) / cw as f32).clamp(0.0, 1.0);
+                let gy = ((fy - m as f32) / ch as f32).clamp(0.0, 1.0);
+                let bg = bd.sample(fx - m as f32, fy - m as f32);
+                let mut rr = bg.0 * (1.0 - CARD_TINT_MIX) + CARD_TINT.0 * CARD_TINT_MIX;
+                let mut gg = bg.1 * (1.0 - CARD_TINT_MIX) + CARD_TINT.1 * CARD_TINT_MIX;
+                let mut bb = bg.2 * (1.0 - CARD_TINT_MIX) + CARD_TINT.2 * CARD_TINT_MIX;
+                // 左上受光更亮，右下略沉
+                let t = gx * 0.30 + gy * 0.70;
+                let lift = 10.0 * (1.0 - t) - 5.0 * t;
+                rr += lift;
+                gg += lift;
+                bb += lift * 0.92;
+                s.blend(x, y, (u8c(rr), u8c(gg), u8c(bb)), inside);
+            }
+        }
+    }
+
+    // 2) 玻璃边缘：细暗边 + 内侧高光
+    for y in 0..h {
+        for x in 0..w {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let d = sdf_round_rect(fx, fy, cx, cy, hw, hh, r);
+            if d > 1.4 {
+                continue;
+            }
+            let gy = ((fy - m as f32) / ch as f32).clamp(0.0, 1.0);
+            let hi = band(d + 0.8, 1.2);
+            if hi > 0.004 {
+                let k = 0.14 + 0.50 * (1.0 - gy).powf(1.7);
+                s.blend(x, y, (255, 255, 255), hi * k);
+            }
+        }
+    }
+
+    // 3) 文字（超采样后降采样，边缘干净）
+    let mask = text_mask_for(geo);
+    // 轻微 gamma 提粗，让细笔画在小字号下更实
+    let g_exp = unsafe { TEXT_GAMMA };
+    let lut: Vec<u8> = (0..256)
+        .map(|v| (255.0 * (v as f32 / 255.0).powf(g_exp)).round() as u8)
+        .collect();
+    let mut mask = mask;
+    for v in mask.iter_mut() {
+        *v = lut[*v as usize];
+    }
+    s.blend_mask(&mask, cw, ch, CARD_FG, m, m);
+    s
+}
+
+fn place_card(geo: &CardGeo, anchor_x: i32, anchor_y: i32) -> (i32, i32) {
+    let mut wa = [0i32; 4];
+    let gap = unsafe {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, wa.as_mut_ptr() as *mut c_void, 0);
+        (5.0 * DPI) as i32
+    };
+    let (left, top, right, _bottom) = (wa[0], wa[1], wa[2], wa[3]);
+    let mut x = anchor_x - geo.w / 2;
+    let mut y = anchor_y - geo.h - gap;
+    if x + geo.w > right - 8 {
+        x = right - geo.w - 8;
+    }
+    if x < left + 8 {
+        x = left + 8;
+    }
+    if y < top + 8 {
+        y = top + 8;
+    }
+    (x, y)
+}
+
+fn show_card(anchor_x: i32, anchor_y: i32) {
+    unsafe {
+        CARD_ANCHOR = (anchor_x, anchor_y);
+        let geo = measure_card();
+        let m = 0;
+        let (x, y) = place_card(&geo, anchor_x, anchor_y);
+        let bd = backdrop_for(x, y, geo.w, geo.h);
+        let card = build_card_at(&geo, &bd, m);
+        card.present(CARD_HWND, x - m, y - m);
+        SetWindowPos(CARD_HWND, HWND_TOPMOST, x - m, y - m, card.w, card.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        ShowWindow(CARD_HWND, SW_SHOWNOACTIVATE);
+        CARD_VISIBLE = true;
+    }
+}
+
+fn hide_card() {
+    unsafe {
+        if CARD_VISIBLE {
+            ShowWindow(CARD_HWND, SW_HIDE);
+            CARD_VISIBLE = false;
+        }
+    }
+}
+
+// ---------------- 自启动 ----------------
+
+fn exe_path() -> String {
+    unsafe {
+        let mut buf = vec![0u16; 1024];
+        let n = GetModuleFileNameW(ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32);
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+}
+
+fn autostart_enabled() -> bool {
+    unsafe {
+        let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let mut key: usize = 0;
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != ERROR_SUCCESS {
+            return false;
+        }
+        let name = wide("BatteryTray");
+        let mut buf = vec![0u8; 1024];
+        let mut size: u32 = buf.len() as u32;
+        let mut ty: u32 = 0;
+        let rc = RegQueryValueExW(key, name.as_ptr(), ptr::null_mut(), &mut ty, buf.as_mut_ptr(), &mut size);
+        RegCloseKey(key);
+        rc == ERROR_SUCCESS
+    }
+}
+
+fn set_autostart(on: bool) {
+    unsafe {
+        let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let mut key: usize = 0;
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &mut key) != ERROR_SUCCESS {
+            return;
+        }
+        let name = wide("BatteryTray");
+        if on {
+            let val = wide(&format!("\"{}\"", exe_path()));
+            RegSetValueExW(
+                key,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                val.as_ptr() as *const u8,
+                (val.len() * 2) as u32,
+            );
+        } else {
+            RegDeleteValueW(key, name.as_ptr());
+        }
+        RegCloseKey(key);
+    }
+}
+
+// ---------------- 菜单 ----------------
+
+const MENU_REFRESH: usize = 1001;
+const MENU_AUTOSTART: usize = 1002;
+const MENU_EXIT: usize = 1003;
+
+fn show_menu(hwnd: HWND, x: i32, y: i32) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        let r = wide("立即刷新");
+        let a = wide(if autostart_enabled() { "开机自启  ✓" } else { "开机自启" });
+        let e = wide("退出");
+        AppendMenuW(menu, MF_STRING, MENU_REFRESH, r.as_ptr());
+        AppendMenuW(menu, MF_STRING, MENU_AUTOSTART, a.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        AppendMenuW(menu, MF_STRING, MENU_EXIT, e.as_ptr());
+        SetForegroundWindow(hwnd);
+        MENU_OPEN = true;
+        let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, x, y, 0, hwnd, ptr::null_mut());
+        MENU_OPEN = false;
+        DestroyMenu(menu);
+        // 菜单关闭后光标仍停在图标上，先抑制一次，等它离开再允许弹卡片
+        SUPPRESS = true;
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        match cmd as usize {
+            MENU_REFRESH => {
+                request_refresh();
+            }
+            MENU_AUTOSTART => {
+                set_autostart(!autostart_enabled());
+            }
+            MENU_EXIT => {
+                DestroyWindow(hwnd);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn request_refresh() {
+    if let Some(tx) = TX.get() {
+        if let Ok(g) = tx.lock() {
+            if let Some(s) = g.as_ref() {
+                let _ = s.send(());
+            }
+        }
+    }
+}
+
+// ---------------- 窗口过程 ----------------
+
+unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if WM_TASKBAR_CREATED != 0 && msg == WM_TASKBAR_CREATED {
+        add_tray();
+        update_tray();
+        return 0;
+    }
+    match msg {
+        WM_TRAY => {
+            let event = (lp as u32) & 0xFFFF;
+            let ax = (wp & 0xFFFF) as i16 as i32;
+            let ay = ((wp >> 16) & 0xFFFF) as i16 as i32;
+            match event {
+                NIN_POPUPOPEN => {
+                    let anchor = if ax == 0 && ay == 0 {
+                        let mut p = POINT { x: 0, y: 0 };
+                        GetCursorPos(&mut p);
+                        (p.x, p.y)
+                    } else {
+                        (ax, ay)
+                    };
+                    show_card(anchor.0, anchor.1);
+                }
+                NIN_POPUPCLOSE => hide_card(),
+                NIN_SELECT | WM_LBUTTONUP => {
+                    hide_card();
+                    request_refresh();
+                }
+                WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    hide_card();
+                    SUPPRESS = true;
+                    let mut p = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut p);
+                    show_menu(hwnd, p.x, p.y);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_REFRESHED => {
+            update_tray();
+            if CARD_VISIBLE {
+                let a = CARD_ANCHOR;
+                show_card(a.0, a.1);
+            }
+            0
+        }
+        WM_TIMER => {
+            if MENU_OPEN {
+                return 0;
+            }
+            refresh_icon_rect();
+            let over = cursor_in_icon();
+            if !over {
+                SUPPRESS = false;
+            }
+            if over && !CARD_VISIBLE && !SUPPRESS {
+                let cx = (ICON_RECT[0] + ICON_RECT[2]) / 2;
+                let top = ICON_RECT[1];
+                show_card(cx, top);
+                let now = GetTickCount64();
+                let stale = {
+                    let s = snap().lock().unwrap();
+                    now.saturating_sub(s.kb.updated) > 60_000 || now.saturating_sub(s.ms.updated) > 60_000
+                };
+                if stale {
+                    request_refresh();
+                }
+            } else if !over && CARD_VISIBLE {
+                hide_card();
+            }
+            0
+        }
+        WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
+            update_tray();
+            0
+        }
+        WM_DESTROY => {
+            KillTimer(hwnd, 1);
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = 1;
+            Shell_NotifyIconW(NIM_DELETE, &mut nid);
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--dump") {
+        debug_dump();
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--kbcmd") {
+        let cmd = args
+            .get(i + 1)
+            .and_then(|v| u8::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0x4A);
+        kb_cmd(cmd);
+        return;
+    }
+    if args.iter().any(|a| a == "--kbfeat") {
+        kb_feat();
+        return;
+    }
+    if args.iter().any(|a| a == "--kbraw") {
+        kb_raw();
+        return;
+    }
+    if args.iter().any(|a| a == "--fonttest") {
+        let geo = measure_card_with(vec!["X99 V2  100%".to_string(), "G04  80%".to_string()]);
+        let bd = synthetic_backdrop(geo.w, geo.h);
+        let cases: [(&str, &str, f32, f32); 6] = [
+            ("a_mix35", "", 0.35, 1.0),
+            ("b_mix20", "", 0.20, 1.0),
+            ("c_mix0", "", 0.0, 1.0),
+            ("d_semi60", "Segoe UI Semilight", 0.60, 1.0),
+            ("e_semi35", "Segoe UI Semilight", 0.35, 1.0),
+            ("f_semi60t", "Segoe UI Semilight", 0.60, 1.12),
+        ];
+        for (name, face, mix, gamma) in cases {
+            unsafe {
+                TEXT_MODE = 3;
+                TEXT_MIX = mix;
+                TEXT_GAMMA = gamma;
+                TEXT_FACE = if face.is_empty() { None } else { Some(wide(face)) };
+            }
+            let g2 = measure_card_with(vec!["X99 V2  100%".to_string(), "G04  80%".to_string()]);
+            let card = build_card_at(&g2, &bd, 11);
+            write_bmp(&format!("font_{}.bmp", name), (250, 250, 252), &card, 1);
+        }
+        unsafe {
+            TEXT_FACE = None;
+        }
+        unsafe {
+            TEXT_MODE = 3;
+            TEXT_GAMMA = 1.0;
+            TEXT_MIX = 0.20;
+            TEXT_FACE = None;
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--autostart") {
+        set_autostart(true);
+        return;
+    }
+    if args.iter().any(|a| a == "--no-autostart") {
+        set_autostart(false);
+        return;
+    }
+    unsafe {
+        // 单实例
+        let mtx_name = wide("Local\\BatteryTraySingleInstance");
+        let _mtx = CreateMutexW(ptr::null_mut(), 0, mtx_name.as_ptr());
+        if GetLastError() == 183 {
+            return;
+        }
+
+        DPI = GetDpiForSystem() as f32 / 96.0;
+
+        let inst = GetModuleHandleW(ptr::null());
+        let cls = wide("BatteryTrayWnd");
+        let mut wc: WNDCLASSEXW = std::mem::zeroed();
+        wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+        wc.lpfnWndProc = Some(tray_proc);
+        wc.hInstance = inst;
+        wc.lpszClassName = cls.as_ptr();
+        RegisterClassExW(&wc);
+
+        TRAY_HWND = CreateWindowExW(0, cls.as_ptr(), cls.as_ptr(), WS_POPUP, 0, 0, 0, 0, ptr::null_mut(), ptr::null_mut(), inst, ptr::null_mut());
+
+        let card_cls = wide("BatteryTrayCard");
+        let mut wc2: WNDCLASSEXW = std::mem::zeroed();
+        wc2.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+        wc2.lpfnWndProc = Some(card_proc);
+        wc2.hInstance = inst;
+        wc2.lpszClassName = card_cls.as_ptr();
+        RegisterClassExW(&wc2);
+        CARD_HWND = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            card_cls.as_ptr(),
+            card_cls.as_ptr(),
+            WS_POPUP,
+            0, 0, 10, 10,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            inst,
+            ptr::null_mut(),
+        );
+        // 圆角由自己绘制；交给 DWM 会在窗口矩形（含投影留白）上画一圈边框
+
+        // 托盘图标
+        let taskbar_created = wide("TaskbarCreated");
+        WM_TASKBAR_CREATED = RegisterWindowMessageW(taskbar_created.as_ptr());
+        add_tray();
+
+        // 首次读数 + 后台轮询线程
+        load_state();
+        refresh_once();
+        update_tray();
+
+        let (tx, rx): (Sender<()>, Receiver<()>) = channel();
+        *TX.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(tx);
+        let hwnd_val = TRAY_HWND as usize;
+        thread::spawn(move || loop {
+            refresh_once();
+            save_state();
+            PostMessageW(hwnd_val as HWND, WM_REFRESHED, 0, 0);
+            // 数据都新鲜时低频轮询；有设备没读到就高频重试（键盘一按就醒来）
+            let now = GetTickCount64();
+            let fresh = {
+                let s = snap().lock().unwrap();
+                let ok = |d: &DevState| d.level.is_some() && now.saturating_sub(d.updated) < 120_000;
+                ok(&s.kb) && ok(&s.ms)
+            };
+            let wait = if fresh { 30 } else { 5 };
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(wait));
+        });
+
+        refresh_icon_rect();
+        SetTimer(TRAY_HWND, 1, 180, ptr::null_mut());
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
