@@ -97,12 +97,36 @@ impl Rule {
             req.resize(want, 0);
         }
         let reply = match self.mode {
-            Mode::Output => hid::exchange1(path, &req, &|b: &[u8]| self.reply_ok(b), 1500)?,
-            Mode::Feature => {
-                if !hid::set_feature(path, &req) {
-                    return None;
+            Mode::Output => {
+                let once = || hid::exchange1(path, &req, &|b: &[u8]| self.reply_ok(b), 1500);
+                match once() {
+                    Some(v) => v,
+                    None => {
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                        once()?
+                    }
                 }
-                hid::get_feature(path, req[0], want.max(req.len()))?
+            }
+            Mode::Feature => {
+                // FeatLen 因设备而异，SetFeature/GetFeature 的缓冲长度必须与报表长度一致，
+                // 所以按常见长度逐个试，取第一条能通过 expect 的应答。
+                let mut got = None;
+                for len in [want, 65usize, 64, 32, 16, 8] {
+                    let mut r = req.clone();
+                    if r.len() < len {
+                        r.resize(len, 0);
+                    }
+                    if !hid::set_feature(path, &r) {
+                        continue;
+                    }
+                    if let Some(b) = hid::get_feature(path, r[0], len) {
+                        if self.reply_ok(&b) {
+                            got = Some(b);
+                            break;
+                        }
+                    }
+                }
+                got?
             }
         };
         if !self.reply_ok(&reply) {
@@ -159,6 +183,12 @@ fn load() -> Vec<Rule> {
             }
         }
     }
+    // 具体程度：pid > page > 仅 vid。稳定排序，同分保持加载顺序（用户目录覆盖 exe 目录）。
+    out.sort_by_key(|r| {
+        std::cmp::Reverse(
+            r.pid.is_some() as u8 * 4 + r.page.is_some() as u8 * 2 + r.vid.is_some() as u8,
+        )
+    });
     out
 }
 

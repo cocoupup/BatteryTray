@@ -51,9 +51,29 @@ impl Hidpp {
     }
 
     fn raw(&self, idx: u8, b2: u8, b3: u8, params: &[u8], timeout_ms: u32) -> Resp {
-        let (path, len) = match (&self.long, &self.short) {
-            (Some(p), _) => (p, 20usize),
-            (None, Some(p)) => (p, 7usize),
+        self.raw_with(idx, b2, b3, params, timeout_ms, false)
+    }
+
+    /// force_short：HID++ 1.0 的寄存器（0x81 …）只走 7 字节短包，发长包设备不认。
+    fn raw_with(
+        &self,
+        idx: u8,
+        b2: u8,
+        b3: u8,
+        params: &[u8],
+        timeout_ms: u32,
+        force_short: bool,
+    ) -> Resp {
+        let (path, len) = match (&self.short, &self.long) {
+            (Some(s), Some(l)) => {
+                if force_short {
+                    (s, 7usize)
+                } else {
+                    (l, 20usize)
+                }
+            }
+            (Some(s), None) => (s, 7usize),
+            (None, Some(l)) => (l, 20usize),
             (None, None) => return Resp::NoReply,
         };
         let mut msg = vec![0u8; len];
@@ -94,9 +114,31 @@ impl Hidpp {
         }
     }
 
+    /// 特性索引在每个设备上是固定的，缓存起来：设备休眠时每条请求都要等到超时，
+    /// 不缓存的话每次刷新会白发 3 条。
     fn feature_index(&self, idx: u8, feature: u16) -> Option<u8> {
+        let key = self.long.clone().or_else(|| self.short.clone());
+        if let Some(k) = &key {
+            let hit = feat_cache()
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(p, f, _)| p == k && *f == feature)
+                .map(|(_, _, v)| *v);
+            if let Some(v) = hit {
+                return Some(v);
+            }
+        }
         let p = self.call(idx, 0x00, 0, &[(feature >> 8) as u8, feature as u8])?;
-        p.first().copied().filter(|v| *v != 0)
+        let v = p.first().copied().filter(|x| *x != 0)?;
+        if let Some(k) = key {
+            let mut c = feat_cache().lock().unwrap();
+            if c.len() > 64 {
+                c.clear();
+            }
+            c.push((k, feature, v));
+        }
+        Some(v)
     }
 
     /// ping：能应答且 p[0] >= 2 才算 HID++ 2.0 设备
@@ -159,13 +201,13 @@ impl Hidpp {
 
     fn hidpp10_battery(&self, idx: u8) -> Option<(u8, bool)> {
         // 1.0：寄存器 0x0D 直接给百分比
-        if let Resp::Ok(p) = self.raw(idx, 0x81, 0x0D, &[], 500) {
+        if let Resp::Ok(p) = self.raw_with(idx, 0x81, 0x0D, &[], 500, true) {
             if p.len() >= 3 && p[0] > 0 && p[0] <= 100 {
                 return Some((p[0], (0x21..=0x26).contains(&p[2])));
             }
         }
         // 寄存器 0x07：7 档
-        if let Resp::Ok(p) = self.raw(idx, 0x81, 0x07, &[], 500) {
+        if let Resp::Ok(p) = self.raw_with(idx, 0x81, 0x07, &[], 500, true) {
             if p.len() >= 2 && p[0] > 0 {
                 const PCT: [u8; 8] = [0, 5, 10, 20, 35, 50, 75, 100];
                 return Some((PCT[(p[0] as usize).min(7)], (0x21..=0x26).contains(&p[1])));
@@ -202,11 +244,15 @@ impl Hidpp {
         }
     }
 
-    /// 设备类型：DEVICE_NAME function 2 → 0/2 键盘，3/4/5 鼠标
-    fn kind(&self, idx: u8) -> Option<Slot> {
+    /// DEVICE_NAME function 2 返回的设备类型：0/2 键盘，3/4/5 鼠标，8 耳机，B/C 手柄
+    fn type_byte(&self, idx: u8) -> Option<u8> {
         let f = self.feature_index(idx, 0x0005)?;
         let p = self.call(idx, f, 2, &[])?;
-        match p.first().copied()? {
+        p.first().copied()
+    }
+
+    fn kind(&self, idx: u8) -> Option<Slot> {
+        match self.type_byte(idx)? {
             0x00 | 0x02 => Some(Slot::Keyboard),
             0x03..=0x05 => Some(Slot::Mouse),
             _ => None,
@@ -226,6 +272,7 @@ fn lithium_percent(mv: i32) -> u8 {
 }
 
 /// 一台罗技设备：序号 + 槽位 + 名字
+#[derive(Clone)]
 pub struct Found {
     pub index: u8,
     pub slot: Slot,
@@ -246,8 +293,50 @@ fn product_guess(name: &str, dongle: bool) -> Option<Slot> {
     None
 }
 
+/// 发现结果缓存：`resolve()` 每轮刷新都会调这里，不缓存的话每个罗技接收器
+/// 每轮都要 ping 6 个序号（睡着的最坏 400ms × 6），把刷新拖到两三秒。
+type CacheEntry = ((u16, u16), u64, Vec<Found>);
+
+/// 特性索引缓存：(短包或长包路径, 特性号, 索引)
+type FeatEntry = (Vec<u16>, u16, u8);
+
+fn feat_cache() -> &'static std::sync::Mutex<Vec<FeatEntry>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<Vec<FeatEntry>>> = std::sync::OnceLock::new();
+    C.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn cache() -> &'static std::sync::Mutex<Vec<CacheEntry>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<Vec<CacheEntry>>> = std::sync::OnceLock::new();
+    C.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+const CACHE_TTL_MS: u64 = 90_000;
+
 /// 在同一个 VID:PID 的接口组上找所有能读到电量的设备（一个接收器可能挂多台）。
 pub fn discover(colls: &[&HidPath]) -> Vec<Found> {
+    let key = colls.first().map(|c| (c.vid, c.pid)).unwrap_or((0, 0));
+    let now = unsafe { crate::ffi::GetTickCount64() };
+    {
+        let c = cache().lock().unwrap();
+        if let Some((_, at, list)) = c.iter().find(|(k, _, _)| *k == key) {
+            if now.saturating_sub(*at) < CACHE_TTL_MS {
+                return list.clone();
+            }
+        }
+    }
+    let found = discover_uncached(colls);
+    let mut c = cache().lock().unwrap();
+    match c.iter_mut().find(|(k, _, _)| *k == key) {
+        Some(e) => {
+            e.1 = now;
+            e.2 = found.clone();
+        }
+        None => c.push((key, now, found.clone())),
+    }
+    found
+}
+
+fn discover_uncached(colls: &[&HidPath]) -> Vec<Found> {
     let shorts: Vec<&HidPath> = colls
         .iter()
         .copied()
@@ -302,13 +391,16 @@ pub fn discover(colls: &[&HidPath]) -> Vec<Found> {
             if !alive {
                 continue;
             }
-            let (level, charging) = match h.battery(idx) {
-                Some(v) => v,
-                None => match h.hidpp10_battery(idx) {
-                    Some(v) => v,
-                    None => continue,
-                },
-            };
+            // 耳机（0x08）、手柄（0x0B/0x0C）不占键鼠槽位，直接跳过
+            if let Some(t) = h.type_byte(idx) {
+                if t == 0x08 || t == 0x0B || t == 0x0C {
+                    continue;
+                }
+            }
+            // 能读到电量才算有效设备（读不到说明这个序号是空的或设备在睡）
+            if h.read_level(idx).is_none() {
+                continue;
+            }
             let name = h.name(idx).unwrap_or_else(|| {
                 if product.is_empty() {
                     "罗技无线设备".to_string()
@@ -320,7 +412,6 @@ pub fn discover(colls: &[&HidPath]) -> Vec<Found> {
                 .kind(idx)
                 .or_else(|| product_guess(&name, is_receiver))
                 .unwrap_or(Slot::Mouse);
-            let _ = (level, charging);
             out.push(Found { index: idx, slot, name });
         }
         if !out.is_empty() {

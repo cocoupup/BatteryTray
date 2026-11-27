@@ -1,4 +1,4 @@
-BatteryTray v1.3.0
+BatteryTray v1.3.1
 ===============
 
 让无线键盘和鼠标的电量，显示在任务栏托盘里。
@@ -26,7 +26,7 @@ https://github.com/cocoupup/BatteryTray
 
 - 只在本地读取接收器的电量数据，不联网、不上传任何东西
 - 没有后台服务，没有常驻进程，一个 exe 就是全部
-- 体积 318 KB，占用内存约 2.5 MB
+- 体积约 327 KB，占用内存约 20 MB（工作集）
 - 首次运行会写一条开机自启注册表项（HKCU\Software\Microsoft\Windows\CurrentVersion\Run）
   不想要的话，右键菜单里点一下「开机自启」就能关掉
 

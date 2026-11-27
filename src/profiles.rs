@@ -192,7 +192,7 @@ pub const PROFILES: &[Profile] = &[
         full: "黑爵 AJAZZ AK820 MAX 键盘（SONiX dongle）",
         slot: Slot::Keyboard,
         proto: Proto::Sonix,
-        ids: &[(0x05AC, 0x024F)],
+        ids: &[],
         hints: &["ak820", "ak980"],
         note: "协议按参考项目真机记录",
         verified: false,
@@ -233,7 +233,7 @@ pub const PROFILES: &[Profile] = &[
         slot: Slot::Mouse,
         proto: Proto::AtkNk,
         ids: &[(0x373B, 0x1216)],
-        hints: &["nk"],
+        hints: &[],
         note: "协议按参考项目真机记录",
         verified: false,
     },
@@ -339,7 +339,8 @@ pub fn parse_id(s: &str) -> Option<(u16, u16)> {
 fn learn(d: &HidPath, slot: Slot, proto: Proto, sub: u8) {
     {
         let mut l = learned().lock().unwrap();
-        if l.iter().any(|(v, p, _, _, _)| *v == d.vid && *p == d.pid) {
+        // 去重键必须带槽位：荣源接收器一个 VID:PID 会同时产出键盘和鼠标两条
+        if l.iter().any(|(v, p, s2, _, _)| *v == d.vid && *p == d.pid && *s2 == slot) {
             return;
         }
         l.push((d.vid, d.pid, slot, proto, sub));
@@ -485,12 +486,33 @@ pub fn read(proto: Proto, path: &[u16], alt: Option<&[u16]>, slot: Slot, sub: u8
 
 // ---------------- 新增协议族 ----------------
 
+/// 在报文里找一段特征字节，返回起始下标。
+/// Report ID 为 0 的集合，回包不带 ID 字节；带 ID 的固件会多一个前缀。
+/// 两种布局都靠特征串定位，避免「偏移差一位、读数错得莫名其妙」。
+fn anchor(b: &[u8], pat: &[u8]) -> Option<usize> {
+    if pat.is_empty() || b.len() < pat.len() {
+        return None;
+    }
+    (0..=b.len() - pat.len()).find(|i| &b[*i..*i + pat.len()] == pat)
+}
+
 fn checksum_sum(b: &[u8], from: usize, to: usize) -> u8 {
     let mut s: u32 = 0;
     for x in &b[from..to.min(b.len())] {
         s += *x as u32;
     }
     (s & 0xFF) as u8
+}
+
+/// 单发协议（SONiX / Semico / CHERRY / ATK V75X）首帧常被丢，失败后补一次。
+fn retry_once(f: &dyn Fn() -> Option<(u8, bool)>) -> Option<(u8, bool)> {
+    match f() {
+        Some(v) => Some(v),
+        None => {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            f()
+        }
+    }
 }
 
 fn accept_level(lvl: u8, charging: bool, raw: &[u8]) -> Option<(u8, bool)> {
@@ -503,6 +525,10 @@ fn accept_level(lvl: u8, charging: bool, raw: &[u8]) -> Option<(u8, bool)> {
 
 /// SONiX 键盘：33 字节报表，帧 00 20 01 … sum（sum = byte1..31 之和），电量在 byte[4]。
 pub fn read_sonix(path: &[u16]) -> Option<(u8, bool)> {
+    retry_once(&|| read_sonix_once(path))
+}
+
+fn read_sonix_once(path: &[u16]) -> Option<(u8, bool)> {
     let mut f = [0u8; 33];
     f[0] = 0x00;
     f[1] = 0x20;
@@ -512,18 +538,21 @@ pub fn read_sonix(path: &[u16]) -> Option<(u8, bool)> {
         path,
         &f,
         &|b: &[u8]| {
-            b.len() >= 33
-                && b[1] == 0x20
-                && b[2] == 0x01
-                && (b[32] == 0 || b[32] == checksum_sum(b, 1, 32))
+            // Report ID 为 0 时回包不带 ID 字节，两种布局都靠 20 01 锚点对齐
+            anchor(b, &[0x20, 0x01]).is_some()
         },
         900,
     )?;
-    accept_level(r[4], false, &r)
+    let i = anchor(&r, &[0x20, 0x01])?;
+    accept_level(*r.get(i + 3)?, false, &r)
 }
 
 /// Semico 三模键盘：65 字节，帧 00 AA 55 CC 33 0E，应答 AA 55 CC 33 0E pct state。
 pub fn read_semico(path: &[u16]) -> Option<(u8, bool)> {
+    retry_once(&|| read_semico_once(path))
+}
+
+fn read_semico_once(path: &[u16]) -> Option<(u8, bool)> {
     let mut f = [0u8; 65];
     f[0] = 0x00;
     f[1] = 0xAA;
@@ -531,24 +560,14 @@ pub fn read_semico(path: &[u16]) -> Option<(u8, bool)> {
     f[3] = 0xCC;
     f[4] = 0x33;
     f[5] = 0x0E;
-    let r = hid::exchange1(
-        path,
-        &f,
-        &|b: &[u8]| {
-            b.len() >= 8
-                && b[1] == 0xAA
-                && b[2] == 0x55
-                && b[3] == 0xCC
-                && b[4] == 0x33
-                && b[5] == 0x0E
-        },
-        1000,
-    )?;
+    let head = [0xAA, 0x55, 0xCC, 0x33, 0x0E];
+    let r = hid::exchange1(path, &f, &|b: &[u8]| anchor(b, &head).is_some(), 1000)?;
+    let i = anchor(&r, &head)?;
     // state 0 = 键盘关机 / 不在 2.4G 模式
-    if r[7] == 0 {
+    if *r.get(i + 6)? == 0 {
         return None;
     }
-    accept_level(r[6], false, &r)
+    accept_level(*r.get(i + 5)?, false, &r)
 }
 
 /// 荣源接收器：一条 feature 查询同时回两个槽位。
@@ -590,6 +609,10 @@ fn rongyuan_status(path: &[u16]) -> Option<Vec<u8>> {
 
 /// CHERRY MX 3.0S Wireless：64 字节，report 0x04，type 0x1A，电量在 byte[8]，byte[9] 为 USB 供电。
 pub fn read_cherry(path: &[u16]) -> Option<(u8, bool)> {
+    retry_once(&|| read_cherry_once(path))
+}
+
+fn read_cherry_once(path: &[u16]) -> Option<(u8, bool)> {
     let mut f = [0u8; 64];
     f[0] = 0x04;
     f[3] = 0x1A;
@@ -646,6 +669,10 @@ pub fn read_mchose(path: &[u16]) -> Option<(u8, bool)> {
 
 /// ATK V75X 键盘：report 0x04 + 序号回显 + type 0x1A，电量在 byte[8]，byte[9] 为充电态。
 pub fn read_atk_v75(path: &[u16]) -> Option<(u8, bool)> {
+    retry_once(&|| read_atk_v75_once(path))
+}
+
+fn read_atk_v75_once(path: &[u16]) -> Option<(u8, bool)> {
     static SEQ: Mutex<u16> = Mutex::new(0);
     let seq = {
         let mut s = SEQ.lock().unwrap();
@@ -715,7 +742,12 @@ pub fn read_razer(path: &[u16]) -> Option<(u8, bool)> {
 
 /// 返回实际可用的 transaction id（不同型号不同），失败返回 None。
 fn razer_command(path: &[u16], cmd: u8, args: &mut [u8; 80]) -> Option<u8> {
+    // 整体时间预算：Synapse 占着通道时不能每轮都空转两秒
+    let deadline = unsafe { crate::ffi::GetTickCount64() } + 900;
     for tid in [0x1F, 0x3F, 0xFF, 0x08, 0x9F] {
+        if unsafe { crate::ffi::GetTickCount64() } > deadline {
+            break;
+        }
         let mut rep = [0u8; 91];
         rep[1] = tid;
         rep[5] = 0x02;
@@ -732,6 +764,9 @@ fn razer_command(path: &[u16], cmd: u8, args: &mut [u8; 80]) -> Option<u8> {
         for attempt in 0..6 {
             std::thread::sleep(std::time::Duration::from_millis(if attempt == 0 { 15 } else { 40 }));
             let Some(r) = hid::get_feature(path, 0x00, 91) else { continue };
+            if r.len() < 89 {
+                continue;
+            }
             let mut rcrc = 0u8;
             for b in &r[2..88] {
                 rcrc ^= *b;
@@ -968,7 +1003,7 @@ fn probe(d: &HidPath) -> Vec<(Slot, Proto, u8)> {
     }
 
     // 雷蛇：只在确认是雷蛇 VID 时发，避免把 91 字节 feature 写到别的设备上
-    if d.vid == 0x1532 && d.feat_len == 91 && read_razer(&d.path).is_some() {
+    if d.vid == 0x1532 && d.feat_len == 91 && !razer_not_kb_ms(&d.product) && read_razer(&d.path).is_some() {
         out.push((razer_slot(d.pid), Proto::Razer, 0));
         return out;
     }
@@ -1052,6 +1087,16 @@ const RONGYUAN_IDS: [(u16, u16); 81] = [
 
 fn is_rongyuan(vid: u16, pid: u16) -> bool {
     RONGYUAN_IDS.contains(&(vid, pid))
+}
+
+/// 雷蛇的耳机、手柄也会暴露同一条 91 字节 feature 通道，别把它们塞进键鼠槽。
+fn razer_not_kb_ms(name: &str) -> bool {
+    let n = name.to_lowercase();
+    const BAD: [&str; 10] = [
+        "headset", "headphone", "blackshark", "kraken", "barracuda", "hammerhead", "mouse bungee",
+        "speaker", "leviathan", "handheld",
+    ];
+    BAD.iter().any(|b| n.contains(b))
 }
 
 /// 雷蛇型号 → 槽位（键盘 / 键盘垫 / 笔记本与鼠标分开两张表，照 OpenRazer 抄，不做 PID 区间猜测）
@@ -1144,7 +1189,7 @@ pub fn resolve(devices: &[HidPath]) -> (Option<Binding>, Option<Binding>) {
             break;
         }
         // 雷蛇：型号表外还有一百多个 PID，统一按 feat 长度 + PID 表分槽位
-        if d.vid == 0x1532 && d.feat_len == 91 {
+        if d.vid == 0x1532 && d.feat_len == 91 && !razer_not_kb_ms(&d.product) {
             let slot = razer_slot(d.pid);
             let name = if d.product.is_empty() { "Razer 设备" } else { &d.product };
             let b = make_binding(d, slot, Proto::Razer, name, 0);
@@ -1528,6 +1573,42 @@ mod tests {
         assert_eq!(i, 2);
         assert_eq!(r[i + 6], 0x32); // 50%
         assert_eq!(r[i + 7] as i32 | ((r[i + 8] as i32) << 8), 3928);
+    }
+
+
+    /// SONiX 回包：Report ID 为 0 时不带 ID 字节，带 ID 的固件会多一位前缀。
+    #[test]
+    fn sonix_reply_anchor_both_layouts() {
+        let with_id = [0x00u8, 0x20, 0x01, 0x00, 0x64, 0, 0];
+        let i = anchor(&with_id, &[0x20, 0x01]).unwrap();
+        assert_eq!(i, 1);
+        assert_eq!(with_id[i + 3], 0x64); // 100%
+
+        let no_id = [0x20u8, 0x01, 0x00, 0x32, 0];
+        let i = anchor(&no_id, &[0x20, 0x01]).unwrap();
+        assert_eq!(i, 0);
+        assert_eq!(no_id[i + 3], 0x32); // 50%
+    }
+
+    #[test]
+    fn semico_reply_anchor_both_layouts() {
+        let head = [0xAAu8, 0x55, 0xCC, 0x33, 0x0E];
+        let with_id = [0x00u8, 0xAA, 0x55, 0xCC, 0x33, 0x0E, 0x4B, 0x01];
+        let i = anchor(&with_id, &head).unwrap();
+        assert_eq!(i, 1);
+        assert_eq!((with_id[i + 5], with_id[i + 6]), (0x4B, 1));
+
+        let no_id = [0xAAu8, 0x55, 0xCC, 0x33, 0x0E, 0x32, 0x02];
+        let i = anchor(&no_id, &head).unwrap();
+        assert_eq!(i, 0);
+        assert_eq!((no_id[i + 5], no_id[i + 6]), (0x32, 2));
+    }
+
+    #[test]
+    fn anchor_rejects_short_or_empty() {
+        assert!(anchor(&[], &[0x20, 0x01]).is_none());
+        assert!(anchor(&[0x20], &[0x20, 0x01]).is_none());
+        assert!(anchor(&[0x20, 0x01], &[]).is_none());
     }
 
     #[test]

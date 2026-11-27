@@ -13,7 +13,7 @@ Windows 自带的电池图标只管笔记本，无线键盘和鼠标还剩多少
 
 |          |                                   |
 | -------- | --------------------------------- |
-| **够小**   | 单文件 318 KB，私有内存 2.5 MB，工作集约 19 MB |
+| **够小**   | 单文件约 327 KB，私有内存约 3 MB，工作集约 20 MB |
 | **零依赖**  | 手写 Win32 FFI，不引任何第三方 crate        |
 | **免驱动**  | 直接读接收器的 vendor HID 报表，不装驱动、不起服务   |
 | **悬停即见** | 白色磨砂卡片，移开自动收起，不挡视线                |
@@ -59,7 +59,7 @@ Windows 自带的电池图标只管笔记本，无线键盘和鼠标还剩多少
 
 | 协议 | 通道特征 | 查询帧 | 电量位置 |
 | --- | --- | --- | --- |
-| Compx / AULA | `FF02`/`FF04`:0002，20 字节 | `13 4A …`（末字节 `0x55-sum`） | `byte[5]`，`byte[6]` 高四位充电 |
+| Compx / AULA | `FF02` / `FF04`，20 字节 | `13 4A …`（末字节 `0x55-sum`） | `byte[5]`，`byte[6]` 高四位充电 |
 | Telink | `0001:0000`，33 字节 | `05 24 FA 48` | `byte[4..6]` 小端电压 |
 | ATK 64B | `FF05`，64 字节 | `08 7D 72 02 00 01 07 01` | `72…07` 锚点 +6 |
 | ATK 17B | `FF02`，17 字节 | `08 04 …` | `byte[6]` |
@@ -103,7 +103,7 @@ cargo build --release
 
 - vendor 集合：`0xFF02` / `0x0002`
 - 输出报表：20 字节，报表 ID `0x13`，命令 `0x4A`
-- 末尾校验：`(0x55 - sum(bytes[0..18])) & 0xFF`
+- 末尾校验：`(0x55 - sum(bytes[0..=18])) & 0xFF`
 - 应答：`byte[5]` = 电量百分比，`byte[6]` 高半字节 = 是否充电
 - 设备休眠时会丢包，需要在时间窗口内重发几次
 
@@ -163,7 +163,7 @@ cargo build --release
       "vid": "3554", "pid": "FA09", "usage_page": "FF02",
       "mode": "output", "report_length": 20,
       "request": "13 4A 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 55",
-      "expect": {"0": "13", "1": "CA"},
+      "expect": {"0": "13"},
       "level_offset": 5, "charging_offset": 6, "charging_mask": 16,
       "verified": false
     }
@@ -179,7 +179,7 @@ cargo build --release
 | `report_length` | 请求补齐长度；省略 = 20（output）/ 65（feature） |
 | `request` | 请求报文，十六进制、空格分隔，第 0 字节是 Report ID |
 | `expect` | 回复过滤 `{下标: 期望值}`，只认符合的那条（防止收到厂商软件的包） |
-| `level_offset` | 电量字节下标（从 Report ID 算第 0 个） |
+| `level_offset` | 电量字节下标，从 0 算起（0 是 Report ID；该接口的 Report ID 为 0 时没有 ID 字节，0 就是第一个数据字节） |
 | `scale` / `level_max` | 电量 = 字节 × scale；超过 level_max 视为无效 |
 | `charging_offset` / `charging_mask` | 充电位字节与位掩码 |
 | `verified` | 是否实机验证过，只影响名单标注 |
@@ -231,7 +231,7 @@ BatteryTray.exe --sniff    # 5. 被动监听（期间摇鼠标 / 敲键盘），
 
 ## 路线图
 
-- [x] 键鼠型号适配（型号表 + 产品名 + 协议探针三级识别）
+- [x] 键鼠型号适配（现在是五级：规则 → HID++ → 型号表 → 学习缓存 → 协议探针）
 - [x] 蓝牙设备电量获取方案（DEVPKEY_Bluetooth_Battery）
 - [x] 声明式协议表（protocols.json），加型号不用重新编译
 - [x] 罗技 HID++ / 雷蛇 / 荣源双槽 / SONiX / Semico / CHERRY / MCHOSE / ATK 协议族
@@ -247,7 +247,7 @@ BatteryTray.exe --sniff    # 5. 被动监听（期间摇鼠标 / 敲键盘），
 - **HID++ 1.0 / 2.0**：Logitech HID++ 规范草案、[Solaar](https://github.com/pwr-Solaar/Solaar)、
   [HeadsetControl](https://github.com/Sapd/HeadsetControl)
 - **Razer**：[OpenRazer](https://github.com/openrazer/openrazer) 的 `razerkbd` / `razermouse` 驱动注释
-- **SONiX / Semico / CHERRY / MCHOSE / ATK / 荣源 / 罗技 G435 等**：
+- **SONiX / Semico / CHERRY / MCHOSE / ATK / 荣源 等**：
   [Wireless-Device-Battery-Monitor-CN](https://github.com/fuyue521/Wireless-Device-Battery-Monitor-CN)
   各驱动文件头的协议说明（其上游为 krisgfx9/Wireless-Device-Battery-Monitor，GPLv3）
 - 另参考：[HaloBattery](https://github.com/HeyOkay/HaloBattery)、
