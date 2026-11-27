@@ -1,5 +1,5 @@
 // 最小化 Win32 绑定：只声明本程序用到的 API，避免引入第三方依赖。
-#![allow(non_snake_case, dead_code)]
+#![allow(non_snake_case, dead_code, clippy::upper_case_acronyms)]
 
 use std::ffi::c_void;
 
@@ -158,6 +158,26 @@ pub struct HIDD_ATTRIBUTES {
     pub ProductID: u16,
     pub VersionNumber: u16,
 }
+
+// 设备节点（SetupDiEnumDeviceInfo 用），区别于接口数据
+#[repr(C)]
+pub struct SP_DEVINFO_DATA {
+    pub cbSize: u32,
+    pub ClassGuid: GUID,
+    pub DevInst: u32,
+    pub Reserved: usize,
+}
+
+// 设备属性键，如 DEVPKEY_Bluetooth_Battery
+#[repr(C)]
+pub struct DEVPROPKEY {
+    pub fmtid: GUID,
+    pub pid: u32,
+}
+
+pub const DEVPROP_TYPE_STRING: u32 = 0x0000_0012;
+pub const DEVPROP_TYPE_BYTE: u32 = 0x0000_0003;
+pub const DEVPROP_TYPE_UINT16: u32 = 0x0000_0005;
 
 #[repr(C)]
 pub struct HIDP_CAPS {
@@ -390,6 +410,17 @@ extern "system" {
         set: HANDLE, data: *mut SP_DEVICE_INTERFACE_DATA, detail: *mut c_void, size: u32, needed: *mut u32, info: *mut c_void,
     ) -> i32;
     pub fn SetupDiDestroyDeviceInfoList(set: HANDLE) -> i32;
+    pub fn SetupDiEnumDeviceInfo(set: HANDLE, idx: u32, data: *mut SP_DEVINFO_DATA) -> i32;
+    pub fn SetupDiGetDevicePropertyW(
+        set: HANDLE,
+        dev: *mut SP_DEVINFO_DATA,
+        key: *const DEVPROPKEY,
+        ty: *mut u32,
+        buf: *mut u8,
+        size: u32,
+        needed: *mut u32,
+        flags: u32,
+    ) -> i32;
 }
 
 #[link(name = "hid")]
@@ -400,6 +431,8 @@ extern "system" {
     pub fn HidD_FreePreparsedData(pp: *mut c_void) -> i32;
     pub fn HidP_GetCaps(pp: *mut c_void, caps: *mut HIDP_CAPS) -> i32;
     pub fn HidD_GetFeature(h: HANDLE, buf: *mut c_void, len: u32) -> i32;
+    pub fn HidD_GetProductString(h: HANDLE, buf: *mut c_void, len: u32) -> i32;
+    pub fn HidD_GetManufacturerString(h: HANDLE, buf: *mut c_void, len: u32) -> i32;
 }
 
 #[link(name = "advapi32")]

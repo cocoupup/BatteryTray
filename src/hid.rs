@@ -10,6 +10,25 @@ pub struct HidPath {
     pub usage_page: u16,
     pub usage: u16,
     pub in_len: u16,
+    /// 设备产品名（HidD_GetProductString），用于按型号识别新设备
+    pub product: String,
+}
+
+impl HidPath {
+    /// 归一化产品名，便于关键字匹配
+    pub fn product_lower(&self) -> String {
+        self.product.to_lowercase()
+    }
+}
+
+fn product_of(h: HANDLE) -> String {
+    let mut buf = [0u16; 128];
+    let ok = unsafe { HidD_GetProductString(h, buf.as_mut_ptr() as *mut c_void, (buf.len() * 2) as u32) };
+    if ok == 0 {
+        return String::new();
+    }
+    let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
 }
 
 fn open_path(path: &[u16], access: u32, flags: u32) -> HANDLE {
@@ -95,6 +114,7 @@ pub fn enumerate() -> Vec<HidPath> {
             let mut attrs: HIDD_ATTRIBUTES = std::mem::zeroed();
             attrs.Size = std::mem::size_of::<HIDD_ATTRIBUTES>() as u32;
             let ok = HidD_GetAttributes(h, &mut attrs) != 0;
+            let product = if ok { product_of(h) } else { String::new() };
             CloseHandle(h);
             if !ok {
                 continue;
@@ -107,6 +127,7 @@ pub fn enumerate() -> Vec<HidPath> {
                 usage_page: page,
                 usage,
                 in_len,
+                product,
             });
         }
         SetupDiDestroyDeviceInfoList(set);

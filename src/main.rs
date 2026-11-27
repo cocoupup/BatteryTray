@@ -1,8 +1,10 @@
 #![windows_subsystem = "windows"]
 
+mod bt;
 mod canvas;
 mod ffi;
 mod hid;
+mod profiles;
 
 use canvas::{cov, sdf_round_rect, Surface};
 use ffi::*;
@@ -15,15 +17,10 @@ use std::thread;
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_REFRESHED: u32 = WM_APP + 2;
 
-const KB_VID: u16 = 0x3554;
-const KB_PID: u16 = 0xFA09;
-const MS_VID: u16 = 0x248A;
-const MS_PID: u16 = 0xFA02;
-
 const CARD_FG: (u8, u8, u8) = (20, 20, 20); // #141414
 
 struct DevState {
-    label: &'static str,
+    label: String,
     level: Option<u8>,
     charging: bool,
     present: bool,
@@ -31,8 +28,8 @@ struct DevState {
 }
 
 impl DevState {
-    const fn new(label: &'static str) -> DevState {
-        DevState { label, level: None, charging: false, present: false, updated: 0 }
+    fn new(label: &str) -> DevState {
+        DevState { label: label.to_string(), level: None, charging: false, present: false, updated: 0 }
     }
 }
 
@@ -55,52 +52,84 @@ static mut SUPPRESS: bool = false; // 菜单关闭后，需先离开图标才恢
 static mut DPI: f32 = 1.0;
 
 fn snap() -> &'static Mutex<Snapshot> {
-    SNAP.get_or_init(|| Mutex::new(Snapshot { kb: DevState::new("X99 V2"), ms: DevState::new("G04") }))
+    SNAP.get_or_init(|| Mutex::new(Snapshot { kb: DevState::new("键盘"), ms: DevState::new("鼠标") }))
 }
 
 // ---------------- 设备读数 ----------------
 
-fn percent_from_mv(mv: i32) -> u8 {
-    const MV: [i32; 9] = [4200, 4100, 4000, 3900, 3800, 3700, 3500, 3400, 3200];
-    const PCT: [u8; 9] = [100, 90, 80, 70, 60, 50, 40, 30, 20];
-    for i in 0..MV.len() {
-        if mv >= MV[i] {
-            return PCT[i];
+/// 蓝牙通道兜底：HID 私有报表读不到时（例如设备直接走蓝牙），
+/// 读系统缓存的蓝牙电量属性。20 秒一次，避免频繁枚举设备树。
+fn bt_fallback(hints: &[&str]) -> Option<(u8, bool)> {
+    static CACHE: OnceLock<Mutex<(u64, Vec<bt::BtDev>)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((0, Vec::new())));
+    let mut g = cache.lock().unwrap();
+    let now = unsafe { GetTickCount64() };
+    if now.saturating_sub(g.0) > 20_000 {
+        g.1 = bt::list();
+        g.0 = now;
+    }
+    for d in g.1.iter() {
+        let n = d.name.to_lowercase();
+        if hints.iter().any(|h| n.contains(h)) {
+            return Some((d.level, false));
         }
     }
-    10
+    None
 }
 
-fn read_keyboard(path: &[u16]) -> Option<(u8, bool)> {
-    let mut f = [0u8; 20];
-    f[0] = 0x13;
-    f[1] = 0x4A;
-    let mut sum: u32 = 0;
-    for b in f.iter().take(19) {
-        sum += *b as u32;
-    }
-    f[19] = 0x55u32.wrapping_sub(sum & 0xFF) as u8;
-    let r = hid::exchange(path, &f, &|b: &[u8]| b.len() >= 7 && b[0] == 0x13 && (b[1] & 0x7F) == 0x4A, 4200)?;
-    let level = r[5];
-    if level == 0 || level > 100 {
-        return None;
-    }
-    Some((level, (r[6] & 0xF0) != 0))
-}
+const KB_BT_HINTS: &[&str] = &["mini60", "mini 60", "aula", "狼蛛"];
+const MS_BT_HINTS: &[&str] = &["atk", "dragonfly", "蜻蜓"];
 
-fn read_mouse(path: &[u16]) -> Option<(u8, bool)> {
-    let mut f = [0u8; 33];
-    f[0] = 0x05;
-    f[1] = 0x24;
-    f[2] = 0xFA;
-    f[3] = 0x48;
-    let r = hid::exchange(path, &f, &|b: &[u8]| b.len() >= 7 && b[0] == 0x05 && b[2] == 0xFA && b[3] == 0x48, 3000)?;
-    let raw = r[4] as i32 | ((r[5] as i32) << 8);
-    if raw == 0 {
-        return None; // 接收器在、鼠标休眠
+fn refresh_once() {
+    let devices = hid::enumerate();
+    let (kb_b, ms_b) = profiles::resolve(&devices);
+    let now = unsafe { GetTickCount64() };
+
+    let mut kb_res = kb_b.as_ref().and_then(|b| profiles::read(b.proto, &b.path));
+    let mut ms_res = ms_b.as_ref().and_then(|b| profiles::read(b.proto, &b.path));
+    let mut kb_bt = false;
+    let mut ms_bt = false;
+
+    if kb_res.is_none() {
+        if let Some((lvl, chg)) = bt_fallback(KB_BT_HINTS) {
+            kb_res = Some((lvl, chg));
+            kb_bt = true;
+        }
     }
-    let mv = raw * 990 / 240;
-    Some((percent_from_mv(mv), r[6] != 0))
+    if ms_res.is_none() {
+        if let Some((lvl, chg)) = bt_fallback(MS_BT_HINTS) {
+            ms_res = Some((lvl, chg));
+            ms_bt = true;
+        }
+    }
+
+    let kb_present = kb_b.is_some() || kb_bt;
+    let ms_present = ms_b.is_some() || ms_bt;
+
+    if let Ok(mut s) = snap().lock() {
+        if let Some(b) = &kb_b {
+            s.kb.label = b.name.to_string();
+        }
+        if let Some(b) = &ms_b {
+            s.ms.label = b.name.to_string();
+        }
+        s.kb.present = kb_present;
+        if let Some((lvl, chg)) = kb_res {
+            s.kb.level = Some(lvl);
+            s.kb.charging = chg;
+            s.kb.updated = now;
+        } else if !kb_present {
+            s.kb.level = None;
+        }
+        s.ms.present = ms_present;
+        if let Some((lvl, chg)) = ms_res {
+            s.ms.level = Some(lvl);
+            s.ms.charging = chg;
+            s.ms.updated = now;
+        } else if !ms_present {
+            s.ms.level = None;
+        }
+    }
 }
 
 
@@ -110,31 +139,19 @@ fn read_mouse(path: &[u16]) -> Option<(u8, bool)> {
 fn kb_cmd(cmd: u8) {
     let mut out = String::new();
     let devices = hid::enumerate();
-    match devices
-        .iter()
-        .find(|d| d.vid == KB_VID && d.pid == KB_PID && d.usage_page == 0xFF02 && d.in_len == 20)
-    {
-        Some(d) => {
+    match profiles::resolve(&devices).0 {
+        Some(kb) => {
+            out.push_str(&format!("device: {} {:04X}:{:04X} proto={}\n", kb.name, kb.vid, kb.pid, kb.proto.tag()));
             for round in 0..3 {
-                let mut f = [0u8; 20];
-                f[0] = 0x13;
-                f[1] = cmd;
-                let mut sum: u32 = 0;
-                for b in f.iter().take(19) {
-                    sum += *b as u32;
-                }
-                f[19] = 0x55u32.wrapping_sub(sum & 0xFF) as u8;
-                match hid::exchange(&d.path, &f, &|_: &[u8]| true, 900) {
-                    Some(v) => out.push_str(&format!("cmd {:02X} round {}: {:02X?}
-", cmd, round, &v[..])),
-                    None => out.push_str(&format!("cmd {:02X} round {}: timeout
-", cmd, round)),
+                let f = profiles::compx_frame(cmd);
+                match hid::exchange(&kb.path, &f, &|_: &[u8]| true, 900) {
+                    Some(v) => out.push_str(&format!("cmd {:02X} round {}: {:02X?}\n", cmd, round, &v[..])),
+                    None => out.push_str(&format!("cmd {:02X} round {}: timeout\n", cmd, round)),
                 }
                 thread::sleep(std::time::Duration::from_millis(600));
             }
         }
-        None => out.push_str("no keyboard path
-"),
+        None => out.push_str("no keyboard path\n"),
     }
     let _ = std::fs::write("kbcmd.txt", out);
 }
@@ -142,18 +159,20 @@ fn kb_cmd(cmd: u8) {
 /// 扫描 feature report，寻找比 0x4A 更细的电量数据（只读）。
 fn kb_feat() {
     let mut out = String::new();
-    for d in hid::enumerate().iter().filter(|d| d.vid == KB_VID && d.pid == KB_PID) {
-        out.push_str(&format!("
-== page={:04X} usage={:04X} in={}
-", d.usage_page, d.usage, d.in_len));
-        for id in 0u8..0x20 {
-            if let Some(v) = hid::get_feature(&d.path, id, 24) {
-                if v.iter().skip(1).any(|x| *x != 0) {
-                    out.push_str(&format!("  id {:02X}: {:02X?}
-", id, &v[..]));
+    let devices = hid::enumerate();
+    if let Some(kb) = profiles::resolve(&devices).0 {
+        for d in devices.iter().filter(|d| d.vid == kb.vid && d.pid == kb.pid) {
+            out.push_str(&format!("\n== page={:04X} usage={:04X} in={}\n", d.usage_page, d.usage, d.in_len));
+            for id in 0u8..0x20 {
+                if let Some(v) = hid::get_feature(&d.path, id, 24) {
+                    if v.iter().skip(1).any(|x| *x != 0) {
+                        out.push_str(&format!("  id {:02X}: {:02X?}\n", id, &v[..]));
+                    }
                 }
             }
         }
+    } else {
+        out.push_str("no keyboard path\n");
     }
     let _ = std::fs::write("kbfeat.txt", out);
 }
@@ -161,77 +180,31 @@ fn kb_feat() {
 /// 连续读取键盘原始应答，用于核对电量字段是否可信。
 fn kb_raw() {
     let mut out = String::new();
+    let devices = hid::enumerate();
+    let kb = profiles::resolve(&devices).0;
+    match &kb {
+        Some(b) => out.push_str(&format!("device: {} {:04X}:{:04X} proto={}\n", b.name, b.vid, b.pid, b.proto.tag())),
+        None => out.push_str("no keyboard path\n"),
+    }
     for round in 0..8 {
-        let devices = hid::enumerate();
-        match devices
-            .iter()
-            .find(|d| d.vid == KB_VID && d.pid == KB_PID && d.usage_page == 0xFF02 && d.in_len == 20)
-        {
-            Some(d) => {
-                let mut f = [0u8; 20];
-                f[0] = 0x13;
-                f[1] = 0x4A;
-                let mut sum: u32 = 0;
-                for b in f.iter().take(19) {
-                    sum += *b as u32;
+        if let Some(b) = &kb {
+            let f = profiles::compx_frame(0x4A);
+            let t0 = unsafe { GetTickCount64() };
+            let r = hid::exchange(&b.path, &f, &|_: &[u8]| true, 4200);
+            let ms = unsafe { GetTickCount64() } - t0;
+            match r {
+                Some(v) => {
+                    let n = v.len().min(24);
+                    out.push_str(&format!("round {round} {ms}ms len={} {:02X?}\n", v.len(), &v[..n]));
                 }
-                f[19] = 0x55u32.wrapping_sub(sum & 0xFF) as u8;
-                let t0 = unsafe { GetTickCount64() };
-                let r = hid::exchange(&d.path, &f, &|_: &[u8]| true, 4200);
-                let ms = unsafe { GetTickCount64() } - t0;
-                match r {
-                    Some(v) => {
-                        let n = v.len().min(24);
-                        out.push_str(&format!("round {round} {ms}ms len={} {:02X?}
-", v.len(), &v[..n]));
-                    }
-                    None => out.push_str(&format!("round {round} {ms}ms timeout
-")),
-                }
+                None => out.push_str(&format!("round {round} {ms}ms timeout\n")),
             }
-            None => out.push_str("no keyboard path
-"),
         }
         thread::sleep(std::time::Duration::from_millis(900));
     }
     let _ = std::fs::write("kbraw.txt", out);
 }
 
-fn refresh_once() {
-    let devices = hid::enumerate();
-    let now = unsafe { GetTickCount64() };
-
-    let kb_path = devices
-        .iter()
-        .find(|d| d.vid == KB_VID && d.pid == KB_PID && d.usage_page == 0xFF02 && d.in_len == 20)
-        .map(|d| d.path.clone());
-    let ms_path = devices
-        .iter()
-        .find(|d| d.vid == MS_VID && d.pid == MS_PID && d.usage_page == 0x0001 && d.usage == 0 && d.in_len == 33)
-        .map(|d| d.path.clone());
-
-    let kb_res = kb_path.as_deref().and_then(read_keyboard);
-    let ms_res = ms_path.as_deref().and_then(read_mouse);
-
-    if let Ok(mut s) = snap().lock() {
-        s.kb.present = kb_path.is_some();
-        if let Some((lvl, chg)) = kb_res {
-            s.kb.level = Some(lvl);
-            s.kb.charging = chg;
-            s.kb.updated = now;
-        } else if kb_path.is_none() {
-            s.kb.level = None;
-        }
-        s.ms.present = ms_path.is_some();
-        if let Some((lvl, chg)) = ms_res {
-            s.ms.level = Some(lvl);
-            s.ms.charging = chg;
-            s.ms.updated = now;
-        } else if ms_path.is_none() {
-            s.ms.level = None;
-        }
-    }
-}
 
 
 // ---------------- 读写上次结果 ----------------
@@ -346,8 +319,9 @@ fn debug_dump() {
         ));
     }
     trace(&format!("enumerated {}", txt.len()));
-    // 键盘事务逐步诊断
-    if let Some(kb) = hid::enumerate().iter().find(|d| d.vid == KB_VID && d.pid == KB_PID && d.usage_page == 0xFF02) {
+    // 键盘事务逐步诊断（按档案识别，不再依赖固定 VID/PID）
+    let devices = hid::enumerate();
+    if let Some(kb) = profiles::resolve(&devices).0 {
         hid::diagnose(&kb.path);
     }
     refresh_once();
@@ -406,6 +380,7 @@ fn taskbar_is_light() -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn battery_glyph(c: &mut Surface, x: f32, y: f32, w: f32, h: f32, level: Option<u8>, base: (u8, u8, u8), fill: (u8, u8, u8)) {
     let r = h * 0.28;
     c.fill_round_rect(x, y, w, h, r, base, 1.0, f32::MAX);
@@ -460,8 +435,8 @@ fn icon_surface(level_kb: Option<u8>, level_ms: Option<u8>) -> Surface {
                         b += (p & 0xFF) * pa;
                     }
                 }
-                let alpha = (a / k) as u32;
-                let (rr, gg, bb) = if a > 0 { (r / a, g / a, b / a) } else { (0, 0, 0) };
+                let alpha = a / k;
+                let (rr, gg, bb) = (r.checked_div(a).unwrap_or(0), g.checked_div(a).unwrap_or(0), b.checked_div(a).unwrap_or(0));
                 small.px[(y * small.w + x) as usize] = alpha << 24 | rr << 16 | gg << 8 | bb;
             }
         }
@@ -1191,6 +1166,24 @@ unsafe extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--scan") {
+        let report = profiles::scan_report(&hid::enumerate());
+        let _ = std::fs::write("scan.txt", &report);
+        let _ = std::fs::write(
+            "scan_bt.txt",
+            format!("{}\n\n{}\n", report, bt::report()),
+        );
+        return;
+    }
+    if args.iter().any(|a| a == "--probe") {
+        let devices = hid::enumerate();
+        let _ = std::fs::write("probe_raw.txt", profiles::probe_report(&devices));
+        return;
+    }
+    if args.iter().any(|a| a == "--bt") {
+        let _ = std::fs::write("bt.txt", bt::report());
+        return;
+    }
     if args.iter().any(|a| a == "--dump") {
         debug_dump();
         return;

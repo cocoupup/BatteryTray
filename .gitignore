@@ -8,3 +8,14 @@
 
 # 本地素材
 *.bmp
+
+# 诊断产物（--scan / --probe / --bt / --dump 生成，不入库）
+scan.txt
+scan_bt.txt
+probe_raw.txt
+probe_debug.txt
+bt.txt
+kbraw.txt
+kbcmd.txt
+kbfeat.txt
+trace.txt
