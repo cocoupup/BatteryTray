@@ -22,3 +22,7 @@ trace.txt
 read.txt
 feat.txt
 sniff.txt
+
+# 本地测试运行目录
+run/
+rules.txt

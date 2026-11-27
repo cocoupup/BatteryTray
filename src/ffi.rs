@@ -431,6 +431,7 @@ extern "system" {
     pub fn HidD_FreePreparsedData(pp: *mut c_void) -> i32;
     pub fn HidP_GetCaps(pp: *mut c_void, caps: *mut HIDP_CAPS) -> i32;
     pub fn HidD_GetFeature(h: HANDLE, buf: *mut c_void, len: u32) -> i32;
+    pub fn HidD_SetFeature(h: HANDLE, buf: *const c_void, len: u32) -> i32;
     pub fn HidD_GetProductString(h: HANDLE, buf: *mut c_void, len: u32) -> i32;
     pub fn HidD_GetManufacturerString(h: HANDLE, buf: *mut c_void, len: u32) -> i32;
 }

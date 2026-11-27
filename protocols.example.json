@@ -1,0 +1,50 @@
+{
+  "_说明": "BatteryTray 声明式协议表。放在 exe 同目录，或 %LOCALAPPDATA%\\BatteryTray\\protocols.json。改完运行 BatteryTray.exe --rules 确认被读到。字段见 README「适配新设备」。",
+  "_示例": "下面三条都是示例：第 1 条是前行者 X99 V2 的等价写法（内置已支持，这里只是对照），第 2 条演示 feature 通道，第 3 条演示同 VID 全认 + 缩放。",
+  "rules": [
+    {
+      "name": "示例：Compx 20 字节输出报表",
+      "slot": "keyboard",
+      "vid": "3554",
+      "pid": "FA09",
+      "usage_page": "FF02",
+      "mode": "output",
+      "report_length": 20,
+      "request": "13 4A 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 55",
+      "expect": { "0": "13" },
+      "level_offset": 5,
+      "level_max": 100,
+      "charging_offset": 6,
+      "charging_mask": 16,
+      "verified": false,
+      "_备注": "只用 0:13 过滤：回包的命令字节可能是 4A 也可能是 CA（最高位被置上），写成 1:CA 反而匹配不到"
+    },
+    {
+      "name": "示例：feature 通道取第 9 字节",
+      "slot": "mouse",
+      "vid": "5253",
+      "usage_page": "FF01",
+      "mode": "feature",
+      "report_length": 65,
+      "request": "12 F9",
+      "expect": { "0": "12", "1": "F9" },
+      "level_offset": 11,
+      "verified": false,
+      "_备注": "pid 省略 = 这个 VID 下所有型号都试；feature 模式只发 SetFeature + GetFeature，不改设备配置"
+    },
+    {
+      "name": "示例：同 VID 全认 + 电量按 0.5 缩放",
+      "slot": "mouse",
+      "vid": "25A7",
+      "usage_page": "FF02",
+      "mode": "output",
+      "report_length": 17,
+      "request": "08 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 49",
+      "expect": { "0": "08" },
+      "level_offset": 6,
+      "scale": 0.5,
+      "level_max": 100,
+      "verified": false
+    }
+  ]
+}

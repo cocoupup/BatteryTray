@@ -2,6 +2,7 @@
 // 目标：新键鼠不再需要改常量重编译——按「已知型号表 → 产品名关键字 → 协议探针」三级识别，
 // 探针命中的结果写入 devices.txt，下次启动直接复用。
 use crate::hid::{self, HidPath};
+use crate::rules;
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -35,7 +36,7 @@ impl Slot {
 /// 已实现的私有协议族。新增厂商只需在这里加一个变体 + 一个读函数。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Proto {
-    /// Compx / AULA 系：vendor 集合 0xFF02，20 字节输出报表，0x13/0x4A，末字节校验
+    /// Compx / AULA 系：vendor 集合 0xFF02 / 0xFF04，20 字节输出报表，0x13/0x4A，末字节校验
     Compx,
     /// Telink 系：vendor 集合 0001:0000，33 字节输出报表，05 24 FA 48
     Telink,
@@ -44,6 +45,29 @@ pub enum Proto {
     Atk2,
     /// ATK 系 17 字节通道：vendor 集合 0xFF02，report 0x08，帧 08 04 00…，电量在 byte[6]
     Atk1,
+    /// SONiX 键盘（黑爵 AK820 MAX / AK980 V2、前行者 F108 Pro 等）：
+    /// dongle 05AC:024F / 0C45:FEFE，FF60:0061，33 字节报表，帧 20 01 00…sum
+    Sonix,
+    /// Semico 三模键盘（Attack Shark X98、黑爵 AK820 Max Plus）：
+    /// 1A2C 系，FF02:0002，65 字节报表，帧 AA 55 CC 33 0E
+    Semico,
+    /// 荣源（Rongyuan）接收器：Attack Shark / 黑爵 / 部分 MSI 在用，
+    /// 一条 feature 查询同时回「键盘槽 + 鼠标槽」的电量（89 个接收器型号）
+    Rongyuan,
+    /// CHERRY MX 3.0S Wireless：FF1C:0092，64 字节，report 0x04，type 0x1A
+    Cherry,
+    /// MCHOSE 鼠标（L7 / M7 / A7 / K7、A5 V2 Ultra）：FF01:0001，feature 0x12，载荷取反
+    McHose,
+    /// ATK V75X 键盘：320F:5088（接收器）/ 5055（线），FF1C:0092，report 0x04，seq 回显
+    AtkV75,
+    /// ATK / VXE 星闪「NK mouse NANO」dongle：373B:1216，FF05:0001，report 0x08，sum 在 byte[1]
+    AtkNk,
+    /// 雷蛇：VID 1532，91 字节 feature，class 0x07 / id 0x80
+    Razer,
+    /// 罗技 HID++ 1.0 / 2.0：VID 046D，特性现场发现，免型号表
+    Hidpp,
+    /// 声明式规则（protocols.json）命中，sub 为规则下标
+    Rule,
     /// 型号已识别，但电量协议尚未适配（只显示设备名，不显示电量）
     Unknown,
 }
@@ -55,6 +79,16 @@ impl Proto {
             Proto::Telink => "telink",
             Proto::Atk2 => "atk2",
             Proto::Atk1 => "atk1",
+            Proto::Sonix => "sonix",
+            Proto::Semico => "semico",
+            Proto::Rongyuan => "rongyuan",
+            Proto::Cherry => "cherry",
+            Proto::McHose => "mchose",
+            Proto::AtkV75 => "atkv75",
+            Proto::AtkNk => "atknk",
+            Proto::Razer => "razer",
+            Proto::Hidpp => "hidpp",
+            Proto::Rule => "rule",
             Proto::Unknown => "none",
         }
     }
@@ -64,6 +98,16 @@ impl Proto {
             "telink" => Some(Proto::Telink),
             "atk2" | "atk" => Some(Proto::Atk2),
             "atk1" => Some(Proto::Atk1),
+            "sonix" => Some(Proto::Sonix),
+            "semico" => Some(Proto::Semico),
+            "rongyuan" => Some(Proto::Rongyuan),
+            "cherry" => Some(Proto::Cherry),
+            "mchose" => Some(Proto::McHose),
+            "atkv75" => Some(Proto::AtkV75),
+            "atknk" => Some(Proto::AtkNk),
+            "razer" => Some(Proto::Razer),
+            "hidpp" | "logitech" => Some(Proto::Hidpp),
+            "rule" | "json" => Some(Proto::Rule),
             "none" | "unknown" => Some(Proto::Unknown),
             _ => None,
         }
@@ -74,6 +118,16 @@ impl Proto {
             Proto::Telink => "Telink",
             Proto::Atk2 => "ATK 64B",
             Proto::Atk1 => "ATK 17B",
+            Proto::Sonix => "SONiX",
+            Proto::Semico => "Semico",
+            Proto::Rongyuan => "荣源双槽",
+            Proto::Cherry => "CHERRY",
+            Proto::McHose => "MCHOSE",
+            Proto::AtkV75 => "ATK V75X",
+            Proto::AtkNk => "ATK 星闪",
+            Proto::Razer => "Razer",
+            Proto::Hidpp => "罗技 HID++",
+            Proto::Rule => "自定义规则",
             Proto::Unknown => "未适配",
         }
     }
@@ -92,9 +146,16 @@ pub struct Profile {
     pub hints: &'static [&'static str],
     /// 备注：适配状态
     pub note: &'static str,
+    /// 是否在实机 / 参考项目真机上核对过电量
+    pub verified: bool,
 }
 
 /// 支持列表。ids 为空表示「型号尚未锁定 VID/PID，靠产品名或协议探针识别」。
+///
+/// 名单分两档：
+///   * verified = true  —— 真机读到过电量，可以对外宣称
+///   * verified = false —— 协议已实现、型号来自参考项目的真机记录，本机未复测；
+///     卡片照常显示，名单里标「未实测」
 pub const PROFILES: &[Profile] = &[
     Profile {
         name: "X99 V2",
@@ -104,6 +165,7 @@ pub const PROFILES: &[Profile] = &[
         ids: &[(0x3554, 0xFA09)],
         hints: &["x99"],
         note: "实测通过",
+        verified: true,
     },
     Profile {
         name: "G04",
@@ -113,6 +175,77 @@ pub const PROFILES: &[Profile] = &[
         ids: &[(0x248A, 0xFA02)],
         hints: &["g04", "ausdom"],
         note: "实测通过",
+        verified: true,
+    },
+    Profile {
+        name: "MX 3.0S",
+        full: "CHERRY MX 3.0S Wireless 键盘",
+        slot: Slot::Keyboard,
+        proto: Proto::Cherry,
+        ids: &[(0x046A, 0x00EA), (0x046A, 0x00E3)],
+        hints: &["mx 3.0s", "mx30s"],
+        note: "协议按参考项目真机记录",
+        verified: false,
+    },
+    Profile {
+        name: "AK820 MAX",
+        full: "黑爵 AJAZZ AK820 MAX 键盘（SONiX dongle）",
+        slot: Slot::Keyboard,
+        proto: Proto::Sonix,
+        ids: &[(0x05AC, 0x024F)],
+        hints: &["ak820", "ak980"],
+        note: "协议按参考项目真机记录",
+        verified: false,
+    },
+    Profile {
+        name: "AK980 V2",
+        full: "黑爵 AJAZZ AK980 V2 键盘（SONiX 0C45 dongle）",
+        slot: Slot::Keyboard,
+        proto: Proto::Sonix,
+        ids: &[(0x0C45, 0xFEFE)],
+        hints: &[],
+        note: "协议按参考项目真机记录",
+        verified: false,
+    },
+    Profile {
+        name: "X98",
+        full: "Attack Shark X98 键盘（Semico）",
+        slot: Slot::Keyboard,
+        proto: Proto::Semico,
+        ids: &[(0x1A2C, 0x8FFF), (0x1A2C, 0xA034)],
+        hints: &["x98"],
+        note: "协议按参考项目真机记录",
+        verified: false,
+    },
+    Profile {
+        name: "V75X",
+        full: "ATK V75X 键盘",
+        slot: Slot::Keyboard,
+        proto: Proto::AtkV75,
+        ids: &[(0x320F, 0x5088), (0x320F, 0x5055)],
+        hints: &["v75x"],
+        note: "协议按参考项目真机记录",
+        verified: false,
+    },
+    Profile {
+        name: "NK NANO",
+        full: "ATK / VXE 星闪鼠标（NK NANO dongle）",
+        slot: Slot::Mouse,
+        proto: Proto::AtkNk,
+        ids: &[(0x373B, 0x1216)],
+        hints: &["nk"],
+        note: "协议按参考项目真机记录",
+        verified: false,
+    },
+    Profile {
+        name: "L7 Ultra",
+        full: "MCHOSE L7 / A5 V2 Ultra 鼠标",
+        slot: Slot::Mouse,
+        proto: Proto::McHose,
+        ids: &[(0x5253, 0x1020), (0x3837, 0x100C)],
+        hints: &["mchose", "迈从"],
+        note: "协议按参考项目真机记录",
+        verified: false,
     },
 ];
 
@@ -120,10 +253,14 @@ pub const PROFILES: &[Profile] = &[
 pub struct Binding {
     pub slot: Slot,
     pub proto: Proto,
-    pub name: &'static str,
+    pub name: String,
     pub path: Vec<u16>,
+    /// 同一设备的第二条通道（罗技 HID++ 的长包集合）；没有则为 None
+    pub alt: Option<Vec<u16>>,
     pub vid: u16,
     pub pid: u16,
+    /// 协议内的子通道：HID++ 设备序号 / 荣源槽位 / 规则下标
+    pub sub: u8,
 }
 
 // ---------------- 学习结果持久化 ----------------
@@ -135,8 +272,8 @@ fn learn_path() -> std::path::PathBuf {
     dir.join("devices.txt")
 }
 
-/// 学到的识别结果：VID、PID、槽位、协议
-type Learned = (u16, u16, Slot, Proto);
+/// 学到的识别结果：VID、PID、槽位、协议、子通道
+type Learned = (u16, u16, Slot, Proto, u8);
 
 fn learned() -> &'static Mutex<Vec<Learned>> {
     static L: OnceLock<Mutex<Vec<Learned>>> = OnceLock::new();
@@ -154,7 +291,8 @@ fn learned() -> &'static Mutex<Vec<Learned>> {
                 }
                 if let Some((vid, pid)) = parse_id(f[0]) {
                     if let (Some(slot), Some(proto)) = (Slot::from_tag(f[1]), Proto::from_tag(f[2])) {
-                        v.push((vid, pid, slot, proto));
+                        let sub = f.get(3).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+                        v.push((vid, pid, slot, proto, sub));
                     }
                 }
             }
@@ -198,15 +336,15 @@ pub fn parse_id(s: &str) -> Option<(u16, u16)> {
     Some((vid, pid))
 }
 
-fn learn(d: &HidPath, slot: Slot, proto: Proto) {
+fn learn(d: &HidPath, slot: Slot, proto: Proto, sub: u8) {
     {
         let mut l = learned().lock().unwrap();
-        if l.iter().any(|(v, p, _, _)| *v == d.vid && *p == d.pid) {
+        if l.iter().any(|(v, p, _, _, _)| *v == d.vid && *p == d.pid) {
             return;
         }
-        l.push((d.vid, d.pid, slot, proto));
+        l.push((d.vid, d.pid, slot, proto, sub));
     }
-    let line = format!("{:04X}:{:04X}|{}|{}\n", d.vid, d.pid, slot.tag(), proto.tag());
+    let line = format!("{:04X}:{:04X}|{}|{}|{}\n", d.vid, d.pid, slot.tag(), proto.tag(), sub);
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(learn_path()) {
         let _ = f.write_all(line.as_bytes());
@@ -218,12 +356,26 @@ fn learn(d: &HidPath, slot: Slot, proto: Proto) {
 /// 某协议对应的 vendor 接口特征。
 pub fn iface_ok(proto: Proto, d: &HidPath) -> bool {
     match proto {
-        Proto::Compx => d.usage_page == 0xFF02 && d.in_len >= 20,
+        Proto::Compx => {
+            (d.usage_page == 0xFF02 || d.usage_page == 0xFF04) && d.in_len >= 20 && d.out_len >= 20
+        }
         Proto::Telink => d.usage_page == 0x0001 && d.usage == 0 && d.in_len >= 8,
         // ATK 64 字节私有通道：集合 FF05，输入报表 64 字节
         Proto::Atk2 => d.usage_page == 0xFF05 && d.in_len >= 64,
         // ATK 17 字节通道：集合 FF02 且报表正好 17 字节（与 Compx 的 20 字节区分开）
         Proto::Atk1 => d.usage_page == 0xFF02 && d.in_len == 17,
+        Proto::Sonix => d.usage_page == 0xFF60 && d.usage == 0x0061 && d.in_len >= 33 && d.out_len >= 33,
+        Proto::Semico => d.usage_page == 0xFF02 && d.usage == 0x0002 && d.in_len == 65,
+        Proto::Rongyuan => d.usage_page == 0xFFFF && d.usage == 0x0002 && d.feat_len >= 7,
+        Proto::Cherry | Proto::AtkV75 => d.usage_page == 0xFF1C && d.usage == 0x0092 && d.in_len >= 32,
+        Proto::McHose => d.usage_page == 0xFF01 && d.usage == 0x0001 && d.feat_len >= 65,
+        Proto::AtkNk => d.usage_page == 0xFF05 && d.usage <= 0x0001 && d.out_len >= 64,
+        Proto::Razer => d.feat_len == 91,
+        Proto::Hidpp => {
+            (d.usage_page == 0xFF00 && (d.usage == 0x0001 || d.usage == 0x0002) && d.out_len >= 7)
+                || (d.usage_page == 0xFF43 && d.out_len >= 7)
+        }
+        Proto::Rule => d.usage_page >= 0xFF00 || d.feat_len > 0,
         Proto::Unknown => false,
     }
 }
@@ -311,13 +463,305 @@ pub fn read_telink(path: &[u16]) -> Option<(u8, bool)> {
     Some((percent_from_mv(mv), r[6] != 0))
 }
 
-pub fn read(proto: Proto, path: &[u16]) -> Option<(u8, bool)> {
+pub fn read(proto: Proto, path: &[u16], alt: Option<&[u16]>, slot: Slot, sub: u8) -> Option<(u8, bool)> {
     match proto {
         Proto::Compx => read_compx(path),
         Proto::Telink => read_telink(path),
         Proto::Atk2 => read_atk2(path),
         Proto::Atk1 => read_atk1(path),
+        Proto::Sonix => read_sonix(path),
+        Proto::Semico => read_semico(path),
+        Proto::Rongyuan => read_rongyuan(path, slot),
+        Proto::Cherry => read_cherry(path),
+        Proto::McHose => read_mchose(path),
+        Proto::AtkV75 => read_atk_v75(path),
+        Proto::AtkNk => read_atk_nk(path),
+        Proto::Razer => read_razer(path),
+        Proto::Hidpp => read_hidpp(path, alt, sub),
+        Proto::Rule => rules::read_by_index(sub as usize, path),
         Proto::Unknown => None,
+    }
+}
+
+// ---------------- 新增协议族 ----------------
+
+fn checksum_sum(b: &[u8], from: usize, to: usize) -> u8 {
+    let mut s: u32 = 0;
+    for x in &b[from..to.min(b.len())] {
+        s += *x as u32;
+    }
+    (s & 0xFF) as u8
+}
+
+fn accept_level(lvl: u8, charging: bool, raw: &[u8]) -> Option<(u8, bool)> {
+    if lvl == 0 || lvl > 100 {
+        return None;
+    }
+    *last_raw().lock().unwrap() = raw.to_vec();
+    Some((lvl, charging))
+}
+
+/// SONiX 键盘：33 字节报表，帧 00 20 01 … sum（sum = byte1..31 之和），电量在 byte[4]。
+pub fn read_sonix(path: &[u16]) -> Option<(u8, bool)> {
+    let mut f = [0u8; 33];
+    f[0] = 0x00;
+    f[1] = 0x20;
+    f[2] = 0x01;
+    f[32] = checksum_sum(&f, 1, 32);
+    let r = hid::exchange1(
+        path,
+        &f,
+        &|b: &[u8]| {
+            b.len() >= 33
+                && b[1] == 0x20
+                && b[2] == 0x01
+                && (b[32] == 0 || b[32] == checksum_sum(b, 1, 32))
+        },
+        900,
+    )?;
+    accept_level(r[4], false, &r)
+}
+
+/// Semico 三模键盘：65 字节，帧 00 AA 55 CC 33 0E，应答 AA 55 CC 33 0E pct state。
+pub fn read_semico(path: &[u16]) -> Option<(u8, bool)> {
+    let mut f = [0u8; 65];
+    f[0] = 0x00;
+    f[1] = 0xAA;
+    f[2] = 0x55;
+    f[3] = 0xCC;
+    f[4] = 0x33;
+    f[5] = 0x0E;
+    let r = hid::exchange1(
+        path,
+        &f,
+        &|b: &[u8]| {
+            b.len() >= 8
+                && b[1] == 0xAA
+                && b[2] == 0x55
+                && b[3] == 0xCC
+                && b[4] == 0x33
+                && b[5] == 0x0E
+        },
+        1000,
+    )?;
+    // state 0 = 键盘关机 / 不在 2.4G 模式
+    if r[7] == 0 {
+        return None;
+    }
+    accept_level(r[6], false, &r)
+}
+
+/// 荣源接收器：一条 feature 查询同时回两个槽位。
+/// 应答 [0]=id [1]=ok [2]=键盘% [3]=鼠标% [4]=键盘离线 [5]=鼠标离线
+pub fn read_rongyuan(path: &[u16], slot: Slot) -> Option<(u8, bool)> {
+    let r = rongyuan_status(path)?;
+    let (lvl, off) = match slot {
+        Slot::Keyboard => (r[2], r[4]),
+        Slot::Mouse => (r[3], r[5]),
+    };
+    if off != 0 {
+        return None;
+    }
+    accept_level(lvl, false, &r)
+}
+
+fn rongyuan_status(path: &[u16]) -> Option<Vec<u8>> {
+    // feat_len 因接收器而异（7~64 都有可能），HidD_SetFeature 要求缓冲长度与报表长度一致，
+    // 所以按常见长度各试一次，第一次写成功就以该长度读回。
+    for len in [8usize, 16, 32, 64] {
+        let mut cmd = vec![0u8; len];
+        cmd[0] = 0x00;
+        cmd[1] = 0xF7;
+        if !hid::set_feature(path, &cmd) {
+            continue;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        for _ in 0..3 {
+            if let Some(r) = hid::get_feature(path, 0x00, len.max(8)) {
+                if r.len() >= 7 && (r[2] | r[3] | r[4] | r[5] | r[6]) != 0 {
+                    return Some(r);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
+    None
+}
+
+/// CHERRY MX 3.0S Wireless：64 字节，report 0x04，type 0x1A，电量在 byte[8]，byte[9] 为 USB 供电。
+pub fn read_cherry(path: &[u16]) -> Option<(u8, bool)> {
+    let mut f = [0u8; 64];
+    f[0] = 0x04;
+    f[3] = 0x1A;
+    f[4] = 0x03;
+    f[7] = 0x55;
+    let sum: u32 = f[3..].iter().map(|b| *b as u32).sum();
+    f[1] = (sum & 0xFF) as u8;
+    f[2] = ((sum >> 8) & 0xFF) as u8;
+    let r = hid::exchange1(
+        path,
+        &f,
+        &|b: &[u8]| b.len() >= 10 && b[0] == 0x04 && b[3] == 0x1A,
+        900,
+    )?;
+    accept_level(r[8], r[9] != 0, &r)
+}
+
+/// MCHOSE 鼠标：feature 0x12，载荷整段取反（含补齐的 0xFF）。
+pub fn read_mchose(path: &[u16]) -> Option<(u8, bool)> {
+    let mut req = [0xFFu8; 65];
+    req[0] = 0x12;
+    req[1] = 0x06 ^ 0xFF;
+    let mut best: Option<(u8, bool, Vec<u8>)> = None;
+    for attempt in 0..4 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if !hid::set_feature(path, &req) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let Some(r) = hid::get_feature(path, 0x12, 65) else { continue };
+        if r.len() < 13 || r[0] != 0x12 || r[1] != (0x06 ^ 0xFF) {
+            continue;
+        }
+        let mut p = [0u8; 11];
+        for (i, slot) in p.iter_mut().enumerate() {
+            *slot = r.get(2 + i).copied().unwrap_or(0) ^ 0xFF;
+        }
+        if p.iter().all(|b| *b == 0) {
+            continue; // 鼠标休眠，接收器只回空载荷
+        }
+        let field = (p[0] as u16) | ((p[1] as u16) << 8);
+        if !matches!(field, 0x5253 | 0x41E4 | 0x3837) {
+            continue;
+        }
+        if p[9] <= 100 {
+            best = Some((p[9], p[10] != 0, r));
+        }
+    }
+    let (lvl, chg, raw) = best?;
+    accept_level(lvl, chg, &raw)
+}
+
+/// ATK V75X 键盘：report 0x04 + 序号回显 + type 0x1A，电量在 byte[8]，byte[9] 为充电态。
+pub fn read_atk_v75(path: &[u16]) -> Option<(u8, bool)> {
+    static SEQ: Mutex<u16> = Mutex::new(0);
+    let seq = {
+        let mut s = SEQ.lock().unwrap();
+        *s = (*s % 0xFFFF) + 1;
+        *s
+    };
+    let mut f = [0u8; 32];
+    f[0] = 0x04;
+    f[1] = (seq & 0xFF) as u8;
+    f[2] = (seq >> 8) as u8;
+    f[3] = 0x1A;
+    let lo = f[1];
+    let hi = f[2];
+    let r = hid::exchange1(
+        path,
+        &f,
+        &|b: &[u8]| {
+            b.len() >= 10 && b[0] == 0x04 && b[1] == lo && b[2] == hi && b[3] == 0x1A && b[5] == 0 && b[6] == 0
+        },
+        1100,
+    )?;
+    if r[9] > 2 {
+        return None;
+    }
+    accept_level(r[8], r[9] == 1 || r[9] == 2, &r)
+}
+
+/// ATK / VXE 星闪 NK dongle：report 0x08，byte[1] 为 byte2..63 之和，cmd 0x07 电量 / 0x0F 充电。
+pub fn read_atk_nk(path: &[u16]) -> Option<(u8, bool)> {
+    fn query(path: &[u16], cmd: u8) -> Option<u8> {
+        let mut f = [0u8; 64];
+        f[0] = 0x08;
+        f[2] = 0x72;
+        f[3] = 0x02;
+        f[5] = 0x01;
+        f[6] = cmd;
+        f[7] = 0x01;
+        f[1] = checksum_sum(&f, 2, 64);
+        let r = hid::exchange1(
+            path,
+            &f,
+            &|b: &[u8]| b.len() >= 8 && b[0] == 0x08 && b[1] == 0x72 && b[5] == cmd,
+            800,
+        )?;
+        if r[2] == 0xFF {
+            return None;
+        }
+        r.get(7).copied()
+    }
+    let lvl = query(path, 0x07)?;
+    if lvl == 0 || lvl > 100 {
+        return None;
+    }
+    let chg = query(path, 0x0F) == Some(1);
+    Some((lvl, chg))
+}
+
+/// 雷蛇：91 字节 feature（report id 0），class 0x07，id 0x80 电量 / 0x84 充电。
+pub fn read_razer(path: &[u16]) -> Option<(u8, bool)> {
+    let mut args = [0u8; 80];
+    razer_command(path, 0x80, &mut args)?;
+    let pct = ((args[1] as u32 * 100 + 127) / 255) as u8;
+    let mut ch = [0u8; 80];
+    let charging = razer_command(path, 0x84, &mut ch).map(|_| ch[1] == 1).unwrap_or(false);
+    accept_level(pct, charging, &args[..8])
+}
+
+/// 返回实际可用的 transaction id（不同型号不同），失败返回 None。
+fn razer_command(path: &[u16], cmd: u8, args: &mut [u8; 80]) -> Option<u8> {
+    for tid in [0x1F, 0x3F, 0xFF, 0x08, 0x9F] {
+        let mut rep = [0u8; 91];
+        rep[1] = tid;
+        rep[5] = 0x02;
+        rep[6] = 0x07;
+        rep[7] = cmd;
+        let mut crc = 0u8;
+        for b in &rep[2..88] {
+            crc ^= *b;
+        }
+        rep[88] = crc;
+        if !hid::set_feature(path, &rep) {
+            return None;
+        }
+        for attempt in 0..6 {
+            std::thread::sleep(std::time::Duration::from_millis(if attempt == 0 { 15 } else { 40 }));
+            let Some(r) = hid::get_feature(path, 0x00, 91) else { continue };
+            let mut rcrc = 0u8;
+            for b in &r[2..88] {
+                rcrc ^= *b;
+            }
+            if r[1] != tid || r[5] != 0x02 || r[6] != 0x07 || r[7] != cmd || r[88] != rcrc {
+                continue;
+            }
+            match r[0] {
+                0x02 => {
+                    args.copy_from_slice(&r[8..88]);
+                    return Some(tid);
+                }
+                0x01 => continue,                       // busy
+                0x04 => break,                          // 接收器超时，换 tid
+                0x03 | 0x05 => return None,             // 不支持
+                _ => break,
+            }
+        }
+    }
+    None
+}
+
+/// 罗技 HID++：sub 为设备序号。
+fn read_hidpp(path: &[u16], alt: Option<&[u16]>, idx: u8) -> Option<(u8, bool)> {
+    match alt {
+        Some(a) if a != path => crate::hidpp::Hidpp::from_paths(Some(path), Some(a)).read_level(idx),
+        // 只有一条通道：不确定它是短包集合还是长包集合，两种报文各试一次
+        _ => crate::hidpp::Hidpp::from_paths(Some(path), None)
+            .read_level(idx)
+            .or_else(|| crate::hidpp::Hidpp::from_paths(None, Some(path)).read_level(idx)),
     }
 }
 
@@ -441,39 +885,119 @@ fn probe_telink(path: &[u16]) -> Option<u8> {
 }
 
 /// 协议探针：只发只读电量命令，收到合法应答即认定。
-fn probe(d: &HidPath) -> Option<(Slot, Proto)> {
+/// 返回命中的 (槽位, 协议, 子通道)——荣源接收器一次能给两个槽位。
+fn probe(d: &HidPath) -> Vec<(Slot, Proto, u8)> {
+    let mut out: Vec<(Slot, Proto, u8)> = Vec::new();
     if !plausible(d) {
-        return None;
+        return out;
     }
-    // ATK 64 字节私有通道：集合 FF05 + 64 字节报表，先试，因为它最特征化
-    if d.usage_page == 0xFF05 && d.in_len >= 64 {
-        if let Some((lvl, _)) = read_atk2(&d.path) {
-            if (1..=100).contains(&lvl) {
-                return Some((Slot::Mouse, Proto::Atk2));
+
+    // 荣源：一条 feature 查询同时确认键盘槽与鼠标槽
+    if d.usage_page == 0xFFFF && d.usage == 0x0002 && d.feat_len >= 7 {
+        if let Some(r) = rongyuan_status(&d.path) {
+            let kb_ok = r[4] == 0 && r[2] >= 1 && r[2] <= 100;
+            let ms_ok = r[5] == 0 && r[3] >= 1 && r[3] <= 100;
+            if kb_ok {
+                out.push((Slot::Keyboard, Proto::Rongyuan, 0));
+            }
+            if ms_ok {
+                out.push((Slot::Mouse, Proto::Rongyuan, 1));
+            }
+            if !out.is_empty() {
+                return out;
             }
         }
     }
+
+    // SONiX 键盘（黑爵 / 前行者 F108 Pro 一类）
+    if d.usage_page == 0xFF60 && d.usage == 0x0061 && d.in_len >= 33 && read_sonix(&d.path).is_some() {
+        out.push((Slot::Keyboard, Proto::Sonix, 0));
+        return out;
+    }
+
+    // Semico 三模键盘
+    if d.usage_page == 0xFF02 && d.usage == 0x0002 && d.in_len == 65 && read_semico(&d.path).is_some() {
+        out.push((Slot::Keyboard, Proto::Semico, 0));
+        return out;
+    }
+
+    // FF1C:0092 —— CHERRY 与 ATK V75X 共用通道，先按 CHERRY 帧问，再按 V75X 帧问
+    if d.usage_page == 0xFF1C && d.usage == 0x0092 && d.in_len >= 32 {
+        if read_cherry(&d.path).is_some() {
+            out.push((Slot::Keyboard, Proto::Cherry, 0));
+            return out;
+        }
+        if read_atk_v75(&d.path).is_some() {
+            out.push((Slot::Keyboard, Proto::AtkV75, 0));
+            return out;
+        }
+    }
+
+    // ATK 64 字节私有通道
+    if d.usage_page == 0xFF05 && d.in_len >= 64 {
+        if let Some((lvl, _)) = read_atk2(&d.path) {
+            if (1..=100).contains(&lvl) {
+                out.push((Slot::Mouse, Proto::Atk2, 0));
+                return out;
+            }
+        }
+        if d.out_len >= 64 {
+            if let Some((lvl, _)) = read_atk_nk(&d.path) {
+                if (1..=100).contains(&lvl) {
+                    out.push((Slot::Mouse, Proto::AtkNk, 0));
+                    return out;
+                }
+            }
+        }
+    }
+
     // ATK 17 字节通道
     if d.usage_page == 0xFF02 && d.in_len == 17 {
         if let Some((lvl, _)) = read_atk1(&d.path) {
             if (1..=100).contains(&lvl) {
-                return Some((Slot::Mouse, Proto::Atk1));
+                out.push((Slot::Mouse, Proto::Atk1, 0));
+                return out;
             }
         }
     }
+
+    // MCHOSE 鼠标（feature 通道）
+    if d.usage_page == 0xFF01 && d.usage == 0x0001 && d.feat_len >= 65 && read_mchose(&d.path).is_some() {
+        out.push((Slot::Mouse, Proto::McHose, 0));
+        return out;
+    }
+
+    // 雷蛇：只在确认是雷蛇 VID 时发，避免把 91 字节 feature 写到别的设备上
+    if d.vid == 0x1532 && d.feat_len == 91 && read_razer(&d.path).is_some() {
+        out.push((razer_slot(d.pid), Proto::Razer, 0));
+        return out;
+    }
+
     // Compx/AULA：vendor 定义页，20 字节以上输入报表
     if d.usage_page >= 0xFF00 && d.in_len >= 20 && probe_compx(&d.path).is_some() {
-        return Some((Slot::Keyboard, Proto::Compx));
+        out.push((Slot::Keyboard, Proto::Compx, 0));
+        return out;
     }
+
     // Telink：顶层集合（usage 0）或 vendor 页，响应 05 xx FA 48
     if probe_telink(&d.path).is_some() {
-        return Some((Slot::Mouse, Proto::Telink));
+        out.push((Slot::Mouse, Proto::Telink, 0));
+        return out;
     }
-    None
+    out
 }
 
-fn make_binding(d: &HidPath, slot: Slot, proto: Proto, name: &'static str) -> Binding {
-    Binding { slot, proto, name, path: d.path.clone(), vid: d.vid, pid: d.pid }
+fn make_binding(d: &HidPath, slot: Slot, proto: Proto, name: &str, sub: u8) -> Binding {
+    Binding {
+        slot,
+        proto,
+        name: name.to_string(),
+        path: d.path.clone(),
+        alt: None,
+        vid: d.vid,
+        pid: d.pid,
+        sub,
+    }
 }
 
 fn name_for(slot: Slot) -> &'static str {
@@ -483,16 +1007,172 @@ fn name_for(slot: Slot) -> &'static str {
     }
 }
 
-/// 三级识别：已知表 → 学习缓存 → 协议探针。
+fn place(kb: &mut Option<Binding>, ms: &mut Option<Binding>, b: Binding) -> bool {
+    match b.slot {
+        Slot::Keyboard => {
+            if kb.is_none() {
+                *kb = Some(b);
+                true
+            } else {
+                false
+            }
+        }
+        Slot::Mouse => {
+            if ms.is_none() {
+                *ms = Some(b);
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// 荣源（Rongyuan）接收器 VID:PID 表：Attack Shark / 黑爵 / 部分 MSI 在用，
+/// 一条 feature 查询同时回键盘槽与鼠标槽。
+const RONGYUAN_IDS: [(u16, u16); 81] = [
+    (0x0DB0, 0x197E), (0x0DB0, 0x8E9A), (0x145F, 0x0376), (0x145F, 0x038D), (0x14A5, 0xC045),
+    (0x25AA, 0x2008), (0x25AA, 0x4008), (0x25AA, 0x4018), (0x3151, 0x4011), (0x3151, 0x4014),
+    (0x3151, 0x4017), (0x3151, 0x4021), (0x3151, 0x4027), (0x3151, 0x402D), (0x3151, 0x4038),
+    (0x3151, 0x5006), (0x3151, 0x5007), (0x3151, 0x5008), (0x3151, 0x5020), (0x3151, 0x5026),
+    (0x3151, 0x502B), (0x3151, 0x5031), (0x3151, 0x5037), (0x3151, 0x5038), (0x3151, 0x503D),
+    (0x3151, 0x503F), (0x3151, 0x5040), (0x3151, 0x5042), (0x3151, 0x5045), (0x3151, 0x504B),
+    (0x3151, 0x504E), (0x3151, 0x5050), (0x3151, 0x5052), (0x3151, 0x5055), (0x3151, 0x505A),
+    (0x342D, 0xE3E0), (0x342D, 0xE3E1), (0x342D, 0xE3E2), (0x342D, 0xE3E6), (0x342D, 0xE3E7),
+    (0x342D, 0xE3E8), (0x342D, 0xE3F5), (0x342D, 0xE3F6), (0x342D, 0xE3F7), (0x342D, 0xE3FB),
+    (0x342D, 0xE3FC), (0x342D, 0xE3FD), (0x347A, 0xA302), (0x347A, 0xA305), (0x374A, 0xA205),
+    (0x374A, 0xA217), (0x374A, 0xA220), (0x374A, 0xA223), (0x374A, 0xA226), (0x374A, 0xA229),
+    (0x374A, 0xA234), (0x374A, 0xA237), (0x374A, 0xA251), (0x374A, 0xA263), (0x374A, 0xA268),
+    (0x374A, 0xA311), (0x374A, 0xA314), (0x374A, 0xA319), (0x374A, 0xA322), (0x374A, 0xA329),
+    (0x374A, 0xA355), (0x379A, 0x1804), (0x379A, 0x1807), (0x38A9, 0x0002), (0x38EE, 0x0000),
+    (0x38EE, 0x0002), (0x38EE, 0x0039), (0x391D, 0x1A04), (0x391D, 0x1A08), (0x391D, 0x1A0E),
+    (0x391D, 0x1A13), (0x391D, 0x1A25), (0x391D, 0x1A2B), (0x391D, 0x1A34), (0x391D, 0x2017),
+    (0x391D, 0x2A05),
+];
+
+fn is_rongyuan(vid: u16, pid: u16) -> bool {
+    RONGYUAN_IDS.contains(&(vid, pid))
+}
+
+/// 雷蛇型号 → 槽位（键盘 / 键盘垫 / 笔记本与鼠标分开两张表，照 OpenRazer 抄，不做 PID 区间猜测）
+fn razer_slot(pid: u16) -> Slot {
+    const KB: [u16; 126] = [
+        0x010D, 0x010E, 0x010F, 0x0111, 0x0113, 0x0118, 0x011A, 0x011B, 0x011C, 0x0201, 0x0202, 0x0203, 0x0204,
+        0x0205, 0x0207, 0x0208, 0x0209, 0x020F, 0x0210, 0x0211, 0x0214, 0x0216, 0x0217, 0x021A, 0x021E, 0x021F,
+        0x0220, 0x0221, 0x0224, 0x0225, 0x0226, 0x0227, 0x0228, 0x022A, 0x022B, 0x022C, 0x022D, 0x022F, 0x0232,
+        0x0233, 0x0234, 0x0235, 0x0237, 0x0239, 0x023A, 0x023B, 0x023F, 0x0240, 0x0241, 0x0243, 0x0244, 0x0245,
+        0x0246, 0x024A, 0x024B, 0x024C, 0x024D, 0x024E, 0x0252, 0x0253, 0x0255, 0x0256, 0x0257, 0x0258, 0x0259,
+        0x025A, 0x025C, 0x025D, 0x025E, 0x0266, 0x0268, 0x0269, 0x026A, 0x026B, 0x026C, 0x026D, 0x026E, 0x026F,
+        0x0270, 0x0271, 0x0276, 0x0279, 0x027A, 0x0282, 0x0287, 0x028A, 0x028B, 0x028C, 0x028D, 0x028F, 0x0290,
+        0x0292, 0x0293, 0x0294, 0x0295, 0x0296, 0x0298, 0x029D, 0x029E, 0x029F, 0x02A0, 0x02A1, 0x02A2, 0x02A3,
+        0x02A5, 0x02A6, 0x02A7, 0x02B0, 0x02B6, 0x02B8, 0x02B9, 0x02BA, 0x02C5, 0x02C6, 0x02C7, 0x02C9, 0x02CD,
+        0x02CF, 0x02D2, 0x02D4, 0x02D5, 0x02D7, 0x02E0, 0x02E1, 0x02EA, 0x0A24,
+    ];
+    if KB.contains(&pid) {
+        Slot::Keyboard
+    } else {
+        Slot::Mouse
+    }
+}
+
+/// 多级识别：声明式规则 → 罗技 HID++（一拖多）→ 已知型号 → 学习缓存 → 协议探针。
 pub fn resolve(devices: &[HidPath]) -> (Option<Binding>, Option<Binding>) {
     let mut kb: Option<Binding> = None;
     let mut ms: Option<Binding> = None;
     // 型号认出来、但找不到对应 vendor 接口时留个名字，避免报告里只剩「未识别」
-    let mut kb_model: Option<(&'static str, Vec<u16>, u16, u16, u16)> = None;
-    let mut ms_model: Option<(&'static str, Vec<u16>, u16, u16, u16)> = None;
+    let mut kb_model: Option<(String, Vec<u16>, u16, u16, u16)> = None;
+    let mut ms_model: Option<(String, Vec<u16>, u16, u16, u16)> = None;
 
-    // 第一轮：已知型号（精确 ID 或产品名）
+    // 第零轮：用户自己的 protocols.json（优先级最高，可覆盖内置判断）
     for d in devices {
+        if let Some((ri, r)) = crate::rules::find(d) {
+            let b = make_binding(d, r.slot, Proto::Rule, &r.name, ri as u8);
+            if place(&mut kb, &mut ms, b) {
+                learn(d, r.slot, Proto::Rule, ri as u8);
+            }
+        }
+    }
+
+    // 第一轮：罗技 HID++（一个接收器可能挂多台设备，必须按 VID:PID 分组整体处理）
+    if kb.is_none() || ms.is_none() {
+        let mut seen: Vec<(u16, u16)> = Vec::new();
+        for d in devices.iter().filter(|d| d.vid == 0x046D) {
+            if seen.contains(&(d.vid, d.pid)) {
+                continue;
+            }
+            seen.push((d.vid, d.pid));
+            let group: Vec<&HidPath> = devices.iter().filter(|x| x.vid == d.vid && x.pid == d.pid).collect();
+            let found = crate::hidpp::discover(&group);
+            if found.is_empty() {
+                continue;
+            }
+            let short = group.iter().find(|c| {
+                c.out_len == 7 && ((c.usage_page == 0xFF00 && c.usage == 0x0001) || c.usage_page == 0xFF43)
+            });
+            let long = group.iter().find(|c| {
+                c.out_len == 20 && ((c.usage_page == 0xFF00 && c.usage == 0x0002) || c.usage_page == 0xFF43)
+            });
+            let (path, alt) = match (short, long) {
+                (Some(s), Some(l)) => (s.path.clone(), Some(l.path.clone())),
+                (None, Some(l)) => (l.path.clone(), None),
+                (Some(s), None) => (s.path.clone(), None),
+                (None, None) => continue,
+            };
+            for f in found {
+                let b = Binding {
+                    slot: f.slot,
+                    proto: Proto::Hidpp,
+                    name: f.name,
+                    path: path.clone(),
+                    alt: alt.clone(),
+                    vid: d.vid,
+                    pid: d.pid,
+                    sub: f.index,
+                };
+                if place(&mut kb, &mut ms, b) {
+                    if let Some(dd) = short.or(long) {
+                        learn(dd, f.slot, Proto::Hidpp, f.index);
+                    }
+                }
+            }
+        }
+    }
+
+    // 第二轮：已知型号（精确 ID 或产品名）+ 雷蛇 PID 表 + 荣源接收器
+    for d in devices {
+        if kb.is_some() && ms.is_some() {
+            break;
+        }
+        // 雷蛇：型号表外还有一百多个 PID，统一按 feat 长度 + PID 表分槽位
+        if d.vid == 0x1532 && d.feat_len == 91 {
+            let slot = razer_slot(d.pid);
+            let name = if d.product.is_empty() { "Razer 设备" } else { &d.product };
+            let b = make_binding(d, slot, Proto::Razer, name, 0);
+            if place(&mut kb, &mut ms, b) {
+                learn(d, slot, Proto::Razer, 0);
+            }
+            continue;
+        }
+        // 荣源接收器：查一次就知道两个槽位在不在线，不必等探针
+        if is_rongyuan(d.vid, d.pid) && d.usage_page == 0xFFFF && d.usage == 0x0002 && d.feat_len >= 7 {
+            if let Some(r) = rongyuan_status(&d.path) {
+                for slot in [Slot::Keyboard, Slot::Mouse] {
+                    let (lvl, off) = match slot {
+                        Slot::Keyboard => (r[2], r[4]),
+                        Slot::Mouse => (r[3], r[5]),
+                    };
+                    if off != 0 || lvl == 0 || lvl > 100 {
+                        continue;
+                    }
+                    let name = if d.product.is_empty() { name_for(slot) } else { &d.product };
+                    let sub = if slot == Slot::Keyboard { 0 } else { 1 };
+                    let b = make_binding(d, slot, Proto::Rongyuan, name, sub);
+                    if place(&mut kb, &mut ms, b) {
+                        learn(d, slot, Proto::Rongyuan, sub);
+                    }
+                }
+            }
+        }
         if let Some(p) = profile_of(d) {
             if !iface_ok(p.proto, d) {
                 // 同一型号会有多个 collection，取输入报表最长的那条作为占位
@@ -505,59 +1185,53 @@ pub fn resolve(devices: &[HidPath]) -> (Option<Binding>, Option<Binding>) {
                     Some((_, _, _, _, l)) => d.in_len > *l,
                 };
                 if better {
-                    *slot_ref = Some((p.name, d.path.clone(), d.vid, d.pid, d.in_len));
+                    *slot_ref = Some((p.name.to_string(), d.path.clone(), d.vid, d.pid, d.in_len));
                 }
                 continue;
             }
-            let slot_taken = match p.slot {
+            let already = match p.slot {
                 Slot::Keyboard => kb.is_some(),
                 Slot::Mouse => ms.is_some(),
             };
-            if slot_taken {
+            if already {
                 continue;
             }
-            let b = make_binding(d, p.slot, p.proto, p.name);
-            learn(d, p.slot, p.proto);
-            match p.slot {
-                Slot::Keyboard => kb = Some(b),
-                Slot::Mouse => ms = Some(b),
+            let b = make_binding(d, p.slot, p.proto, p.name, 0);
+            if place(&mut kb, &mut ms, b) {
+                learn(d, p.slot, p.proto, 0);
             }
         }
     }
 
-    // 第二轮：学习缓存（同一接收器换接口后仍可命中）
+    // 第三轮：学习缓存（同一接收器换接口 / 重启后仍可命中）
     for d in devices {
+        if kb.is_some() && ms.is_some() {
+            break;
+        }
         let hit = {
             let l = learned().lock().unwrap();
-            l.iter().find(|(v, p, _, _)| *v == d.vid && *p == d.pid).copied()
+            l.iter().find(|(v, p, _, _, _)| *v == d.vid && *p == d.pid).copied()
         };
-        if let Some((_, _, slot, proto)) = hit {
-            if !iface_ok(proto, d) {
+        if let Some((_, _, slot, proto, sub)) = hit {
+            if proto != Proto::Rule && !iface_ok(proto, d) {
                 continue;
             }
-            let taken = match slot {
-                Slot::Keyboard => kb.is_some(),
-                Slot::Mouse => ms.is_some(),
-            };
-            if taken {
+            if proto == Proto::Hidpp {
+                // HID++ 需要同组的另一条通道，交给第一轮，这里跳过
                 continue;
             }
-            let b = make_binding(d, slot, proto, name_for(slot));
-            match slot {
-                Slot::Keyboard => kb = Some(b),
-                Slot::Mouse => ms = Some(b),
-            }
+            let b = make_binding(d, slot, proto, name_for(slot), sub);
+            place(&mut kb, &mut ms, b);
         }
     }
 
-    // 第三轮：协议探针（每个 VID:PID 只试一次；单轮最多探 2 个，防止首屏被超时拖住）
+    // 第四轮：协议探针（每个 VID:PID 只试一次；单轮最多探 2 个，防止首屏被超时拖住）
     if kb.is_none() || ms.is_none() {
         let mut budget = 2usize;
         for d in devices {
             if budget == 0 {
                 break;
             }
-            // 已绑定到某个槽的接口不重复探
             let bound = kb.as_ref().is_some_and(|b| b.path == d.path)
                 || ms.as_ref().is_some_and(|b| b.path == d.path);
             if bound {
@@ -566,27 +1240,21 @@ pub fn resolve(devices: &[HidPath]) -> (Option<Binding>, Option<Binding>) {
             if probe_cooling(d.vid, d.pid) {
                 continue;
             }
-            // 已知型号已占用的接口不重复探针
-            let known = profile_of(d).is_some();
-            if known {
+            if profile_of(d).is_some() {
                 continue;
             }
-            if let Some((slot, proto)) = probe(d) {
-                let taken = match slot {
-                    Slot::Keyboard => kb.is_some(),
-                    Slot::Mouse => ms.is_some(),
-                };
-                if taken {
-                    continue;
-                }
-                learn(d, slot, proto);
-                let b = make_binding(d, slot, proto, name_for(slot));
-                match slot {
-                    Slot::Keyboard => kb = Some(b),
-                    Slot::Mouse => ms = Some(b),
-                }
-                budget -= 1;
+            let hits = probe(d);
+            if hits.is_empty() {
+                mark_tried(d.vid, d.pid);
+                continue;
             }
+            for (slot, proto, sub) in hits {
+                let b = make_binding(d, slot, proto, name_for(slot), sub);
+                if place(&mut kb, &mut ms, b) {
+                    learn(d, slot, proto, sub);
+                }
+            }
+            budget -= 1;
             mark_tried(d.vid, d.pid);
         }
     }
@@ -594,12 +1262,30 @@ pub fn resolve(devices: &[HidPath]) -> (Option<Binding>, Option<Binding>) {
     // 只有型号、没有协议：仍然显示名字
     if kb.is_none() {
         if let Some((name, path, vid, pid, _)) = kb_model {
-            kb = Some(Binding { slot: Slot::Keyboard, proto: Proto::Unknown, name, path, vid, pid });
+            kb = Some(Binding {
+                slot: Slot::Keyboard,
+                proto: Proto::Unknown,
+                name,
+                path,
+                alt: None,
+                vid,
+                pid,
+                sub: 0,
+            });
         }
     }
     if ms.is_none() {
         if let Some((name, path, vid, pid, _)) = ms_model {
-            ms = Some(Binding { slot: Slot::Mouse, proto: Proto::Unknown, name, path, vid, pid });
+            ms = Some(Binding {
+                slot: Slot::Mouse,
+                proto: Proto::Unknown,
+                name,
+                path,
+                alt: None,
+                vid,
+                pid,
+                sub: 0,
+            });
         }
     }
 
@@ -639,10 +1325,21 @@ pub fn scan_report(devices: &[HidPath]) -> String {
         )),
         None => s.push_str("鼠标：未识别到接收器\n"),
     }
-    s.push_str(&format!("\n档案表内置 {} 款：\n", PROFILES.len()));
+    s.push_str(&format!("\n档案表内置 {} 款（实测量 = 真机读到过电量）：\n", PROFILES.len()));
     for p in PROFILES {
-        s.push_str(&format!("- {}（{}）{} / {}\n", p.full, p.name, p.proto.cn(), p.note));
+        s.push_str(&format!(
+            "- {}（{}）{} / {} [{}]\n",
+            p.full,
+            p.name,
+            p.proto.cn(),
+            p.note,
+            if p.verified { "实测" } else { "未实测" }
+        ));
     }
+    s.push_str(&format!(
+        "\n声明式规则 {} 条（`--rules` 查看，放 protocols.json 即可加型号）\n",
+        crate::rules::all().len()
+    ));
     s
 }
 
@@ -659,10 +1356,8 @@ fn fmt_exchange(tag: &str, r: Option<Vec<u8>>) -> String {
 /// 用于新设备进门时定位协议（把结果贴进 issue 即可）。
 pub fn probe_report(devices: &[HidPath]) -> String {
     let mut s = String::new();
-    s.push_str("BatteryTray 原始报文探针（只读命令，不改设备状态）
-");
-    s.push_str("================================================
-");
+    s.push_str("BatteryTray 原始报文探针（只读查询命令，不改设备状态）\n");
+    s.push_str("======================================================\n");
     for d in devices {
         let vendor = d.usage_page >= 0xFF00;
         let top = d.usage_page == 0x0001 && d.usage == 0;
@@ -670,42 +1365,100 @@ pub fn probe_report(devices: &[HidPath]) -> String {
             continue;
         }
         s.push_str(&format!(
-            "
-== {:04X}:{:04X} page={:04X} usage={:04X} in={}  {}
-",
+            "\n== {:04X}:{:04X} page={:04X} usage={:04X} in={} out={} feat={}  {}\n",
             d.vid,
             d.pid,
             d.usage_page,
             d.usage,
             d.in_len,
+            d.out_len,
+            d.feat_len,
             if d.product.is_empty() { "(无产品名)" } else { &d.product }
         ));
+
+        let show = |tag: &str, r: Option<(u8, bool)>, buf: &mut String| {
+            match r {
+                Some((lvl, chg)) => {
+                    let raw = take_raw();
+                    let n = raw.len().min(24);
+                    buf.push_str(&format!(
+                        "  {:<12} -> {}%{}   原始={:02X?}\n",
+                        tag,
+                        lvl,
+                        if chg { " 充电中" } else { "" },
+                        &raw[..n]
+                    ));
+                }
+                None => buf.push_str(&format!("  {:<12} -> 无应答\n", tag)),
+            }
+        };
+
+        // 全通道兜底：Compx / Telink 几乎每个 vendor 接口都值得试一次
         let f = compx_frame(0x4A);
-        s.push_str(&fmt_exchange("compx 0x4A", hid::exchange(&d.path, &f, &|_: &[u8]| true, 1200)));
-        let f2 = compx_frame(0x05);
-        s.push_str(&fmt_exchange("compx 0x05", hid::exchange(&d.path, &f2, &|_: &[u8]| true, 1200)));
+        s.push_str(&fmt_exchange("compx 0x4A", hid::exchange(&d.path, &f, &|_: &[u8]| true, 900)));
         let mut t = [0u8; 33];
         t[0] = 0x05;
         t[1] = 0x24;
         t[2] = 0xFA;
         t[3] = 0x48;
-        s.push_str(&fmt_exchange("telink", hid::exchange(&d.path, &t, &|_: &[u8]| true, 1200)));
-        // ATK 64 字节通道：只有报表够长才发，避免长度不符的写失败
-        if d.usage_page == 0xFF05 && d.in_len >= 64 {
-            let a = atk2_frame();
-            s.push_str(&fmt_exchange("atk2 0x08", hid::exchange(&d.path, &a, &|_: &[u8]| true, 1500)));
+        s.push_str(&fmt_exchange("telink", hid::exchange(&d.path, &t, &|_: &[u8]| true, 900)));
+
+        if d.usage_page == 0xFF02 && d.usage == 0x0002 && d.in_len == 65 {
+            show("semico AA55", read_semico(&d.path), &mut s);
         }
         if d.usage_page == 0xFF02 && d.in_len == 17 {
             let mut a1 = [0u8; 17];
             a1[0] = 0x08;
             a1[1] = 0x04;
-            s.push_str(&fmt_exchange("atk1 0x08", hid::exchange(&d.path, &a1, &|_: &[u8]| true, 1500)));
+            s.push_str(&fmt_exchange("atk1 0x08", hid::exchange(&d.path, &a1, &|_: &[u8]| true, 1200)));
+            show("atk1 读出", read_atk1(&d.path), &mut s);
+        }
+        if d.usage_page == 0xFF05 && d.in_len >= 64 {
+            let a = atk2_frame();
+            s.push_str(&fmt_exchange("atk2 0x08", hid::exchange(&d.path, &a, &|_: &[u8]| true, 1200)));
+            show("atk2 读出", read_atk2(&d.path), &mut s);
+            show("atknk 0x07", read_atk_nk(&d.path), &mut s);
+        }
+        if d.usage_page == 0xFF60 && d.usage == 0x0061 && d.in_len >= 33 {
+            show("sonix 20 01", read_sonix(&d.path), &mut s);
+        }
+        if d.usage_page == 0xFF1C && d.usage == 0x0092 {
+            show("cherry 0x1A", read_cherry(&d.path), &mut s);
+            show("atkv75 0x1A", read_atk_v75(&d.path), &mut s);
+        }
+        if d.usage_page == 0xFF01 && d.feat_len >= 65 {
+            show("mchose 0x12", read_mchose(&d.path), &mut s);
+        }
+        if d.usage_page == 0xFFFF && d.usage == 0x0002 && d.feat_len >= 7 {
+            s.push_str(&fmt_exchange("rongyuan F7", rongyuan_status(&d.path)));
+        }
+        if d.vid == 0x1532 && d.feat_len == 91 {
+            show("razer 0x80", read_razer(&d.path), &mut s);
+        }
+        if d.vid == 0x046D {
+            let group: Vec<&HidPath> = devices.iter().filter(|x| x.vid == d.vid && x.pid == d.pid).collect();
+            let found = crate::hidpp::discover(&group);
+            if found.is_empty() {
+                s.push_str("  hidpp        -> 未发现可读电量的设备（可能在休眠，动一下鼠标再试）\n");
+            }
+            for f in found {
+                s.push_str(&format!(
+                    "  hidpp        -> index {:#04X}  {}  {}\n",
+                    f.index,
+                    f.slot.cn(),
+                    f.name
+                ));
+            }
         }
     }
-    s.push_str("
-说明：电量应答通常为 compx 0x4A 的 byte[5]、telink 的 byte[4..6] 电压，
-      或 ATK 系回包中 72..07 锚点之后第 6 字节。
-");
+    s.push_str(
+        "\n说明：\n\
+         · compx 0x4A 的电量在回复 byte[5]、充电位在 byte[6] 高四位\n\
+         · telink 的电量在 byte[4..6]（小端电压，按曲线换算）\n\
+         · atk 系在 72..07 锚点之后第 6 字节\n\
+         · sonix 在 byte[4]、semico 在 byte[6]、cherry 在 byte[8]、mchose 在取反后的 p[9]\n\
+         把本文件贴进 issue，或者照着写一条 protocols.json 规则即可长期支持。\n",
+    );
     s
 }
 
@@ -731,7 +1484,7 @@ pub fn read_report(devices: &[HidPath]) -> String {
         }
         let _ = take_raw();
         let t0 = unsafe { crate::ffi::GetTickCount64() };
-        let r = read(b.proto, &b.path);
+        let r = read(b.proto, &b.path, b.alt.as_deref(), b.slot, b.sub);
         let used = unsafe { crate::ffi::GetTickCount64() } - t0;
         let raw = take_raw();
         match r {

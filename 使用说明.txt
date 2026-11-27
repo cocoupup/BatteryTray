@@ -1,4 +1,4 @@
-BatteryTray v1.2.0
+BatteryTray v1.3.0
 ===============
 
 让无线键盘和鼠标的电量，显示在任务栏托盘里。
@@ -26,7 +26,7 @@ https://github.com/cocoupup/BatteryTray
 
 - 只在本地读取接收器的电量数据，不联网、不上传任何东西
 - 没有后台服务，没有常驻进程，一个 exe 就是全部
-- 体积 265 KB，占用内存约 2.5 MB
+- 体积 318 KB，占用内存约 2.5 MB
 - 首次运行会写一条开机自启注册表项（HKCU\Software\Microsoft\Windows\CurrentVersion\Run）
   不想要的话，右键菜单里点一下「开机自启」就能关掉
 
@@ -42,25 +42,60 @@ https://github.com/cocoupup/BatteryTray
 
 【支持的设备】
 
-目前在实机上验证读数的只有两款：
+真机验证过读数的两款：
 
 - 前行者 X99 V2 键盘（接收器 3554:FA09）
 - 阿斯盾 AUSDOM G04 鼠标（接收器 248A:FA02）
 
-其他型号：程序会自动识别接收器并尝试读取，命中厂商协议就直接显示电量；
-读不到属正常情况，因为电量走的是各厂商自定义 HID 协议，Windows 没有标准接口。
+v1.3.0 起按协议族适配，不再逐个型号写死，同方案的键鼠插上就能读：
 
-自己跑一次诊断，把产物发过来就能适配：
+- Compx / AULA 系（13 4A 报文）
+- Telink 系（05 24 FA 48）
+- ATK 私有（FF05 64 字节 / FF02 17 字节）
+- SONiX 键盘（黑爵 AK820 MAX / AK980 V2、前行者 F108 Pro 一类）
+- Semico 三模键盘（Attack Shark X98、AK820 Max Plus）
+- 荣源接收器（Attack Shark / 黑爵 / 部分 MSI，一条查询同时给键盘和鼠标）
+- CHERRY MX 3.0S Wireless
+- MCHOSE 鼠标（L7 / M7 / A7 / K7、A5 V2 Ultra）
+- ATK V75X 键盘、ATK / VXE 星闪鼠标（NK NANO dongle）
+- 雷蛇无线键鼠（126 个键盘型号 + 鼠标）
+- 罗技全系（HID++ 1.0 / 2.0，一个接收器挂多台也能分开显示）
+
+除前两款外，其余协议来自公开逆向资料和同行的真机记录，我没有同款硬件复测，
+所以第一次用请跑一下 --read 看读数对不对（和厂商驱动显示的电量比一比）。
+读不到不会显示错数，只会显示「—」。
+
+
+【自己的型号不在列表里？】
+
+两种办法，都不用重新编译：
+
+一、如果它「发一包请求、回包里某个字节是电量」，写一条规则就行。
+   在 exe 旁边建 protocols.json（仓库里有 protocols.example.json 可抄）：
+
+   {
+     "rules": [{
+       "name": "我的键盘", "slot": "keyboard",
+       "vid": "3554", "pid": "FA09", "usage_page": "FF02",
+       "mode": "output", "report_length": 20,
+       "request": "13 4A 00 00 ... 校验字节",
+       "expect": {"0": "13"},
+       "level_offset": 5
+     }]
+   }
+
+   写完运行 BatteryTray.exe --rules 看有没有被读到，再 --read 看电量。
+
+二、不确定协议就抓报文，把产物发到 GitHub Issue：
 
   BatteryTray.exe --read     生成 read.txt       两个槽位各读一次，含原始应答
   BatteryTray.exe --scan     生成 scan_bt.txt    所有 HID 设备 + 识别结果
   BatteryTray.exe --probe    生成 probe_raw.txt  逐族原始报文（提 Issue 时附上）
+  BatteryTray.exe --rules    生成 rules.txt      自定义规则加载情况
+  BatteryTray.exe --feat     生成 feat.txt       feature 通道全 ID 扫描
+  BatteryTray.exe --sniff    生成 sniff.txt      被动监听（期间摇鼠标 / 敲键盘）
   BatteryTray.exe --bt       生成 bt.txt         蓝牙设备电量 + 通道自检
 
+以上命令都只发只读查询，不改设备状态、不改配置。
+
 https://github.com/cocoupup/BatteryTray
-
-
-【系统要求】
-
-Windows 10 / 11（64 位）
-无需安装 .NET、运行库或任何依赖，单文件直接跑。

@@ -13,7 +13,7 @@ Windows 自带的电池图标只管笔记本，无线键盘和鼠标还剩多少
 
 |          |                                   |
 | -------- | --------------------------------- |
-| **够小**   | 单文件 265 KB，私有内存 2.5 MB，工作集约 19 MB |
+| **够小**   | 单文件 318 KB，私有内存 2.5 MB，工作集约 19 MB |
 | **零依赖**  | 手写 Win32 FFI，不引任何第三方 crate        |
 | **免驱动**  | 直接读接收器的 vendor HID 报表，不装驱动、不起服务   |
 | **悬停即见** | 白色磨砂卡片，移开自动收起，不挡视线                |
@@ -37,25 +37,54 @@ Windows 自带的电池图标只管笔记本，无线键盘和鼠标还剩多少
 
 ## 支持的设备
 
-只有实机验证过读数的型号才列在这里：
+分两档：**实测** = 真机读到过电量；**未实测** = 协议已实现、型号来自参考项目的真机记录，
+本机没有同款硬件复测。卡片对两档一视同仁，只有这份名单分档。
 
-| 设备 | 类型 | 接收器 VID:PID | 协议系 | 状态 |
+| 设备 | 类型 | 接收器 VID:PID | 协议 | 状态 |
 | --- | --- | --- | --- | --- |
-| 前行者 X99 V2 | 键盘 | `3554:FA09` | Compx / AULA | 实测通过 |
-| 阿斯盾 AUSDOM G04 | 鼠标 | `248A:FA02` | Telink | 实测通过 |
+| 前行者 X99 V2 | 键盘 | `3554:FA09` | Compx / AULA | 实测 |
+| 阿斯盾 AUSDOM G04 | 鼠标 | `248A:FA02` | Telink | 实测 |
+| CHERRY MX 3.0S Wireless | 键盘 | `046A:00EA` / `00E3` | CHERRY | 未实测 |
+| 黑爵 AK820 MAX、AK980 V2 | 键盘 | `05AC:024F` / `0C45:FEFE` | SONiX | 未实测 |
+| Attack Shark X98、黑爵 AK820 Max Plus | 键盘 | `1A2C:8FFF` / `A034` / `A036` | Semico | 未实测 |
+| ATK V75X | 键盘 | `320F:5088` / `5055` | ATK V75X | 未实测 |
+| ATK / VXE 星闪（NK NANO dongle） | 鼠标 | `373B:1216` | ATK 星闪 | 未实测 |
+| MCHOSE L7 / M7 / A7 / K7、A5 V2 Ultra | 鼠标 | `5253:*` / `3837:100C` 等 | MCHOSE | 未实测 |
+| 罗技全系（Unifying / Bolt / LIGHTSPEED / 有线 / 蓝牙） | 键盘鼠标 | `046D:*` | HID++ 1.0 / 2.0 | 未实测 |
+| 雷蛇无线键鼠（PID 表 126 个键盘 + 鼠标） | 键盘鼠标 | `1532:*` | Razer | 未实测 |
+| Attack Shark、黑爵、部分 MSI 的 2.4G 接收器 | 键盘 + 鼠标 | 81 个 VID:PID | 荣源双槽 | 未实测 |
+| 任意设备（自己写规则） | 键盘鼠标 | 任意 | `protocols.json` | 看你的验证 |
 
-识别不依赖写死的 VID/PID，走二级判定：
+### 协议族一览
 
-1. **型号表** — `src/profiles.rs` 里登记的精确 `VID:PID` 与产品名关键字
-2. **协议探针** — 直接发只读电量帧，收到合法应答就认，结果写入
-   `%LOCALAPPDATA%\BatteryTray\devices.txt`，下次启动直接命中
+| 协议 | 通道特征 | 查询帧 | 电量位置 |
+| --- | --- | --- | --- |
+| Compx / AULA | `FF02`/`FF04`:0002，20 字节 | `13 4A …`（末字节 `0x55-sum`） | `byte[5]`，`byte[6]` 高四位充电 |
+| Telink | `0001:0000`，33 字节 | `05 24 FA 48` | `byte[4..6]` 小端电压 |
+| ATK 64B | `FF05`，64 字节 | `08 7D 72 02 00 01 07 01` | `72…07` 锚点 +6 |
+| ATK 17B | `FF02`，17 字节 | `08 04 …` | `byte[6]` |
+| ATK 星闪 | `FF05:0001`，64 字节 | `08 sum 72 02 00 01 07 01` | 应答 `byte[7]`，cmd `0x0F` 为充电 |
+| ATK V75X | `FF1C:0092`，32 字节 | `04 seq 1A` | `byte[8]`，`byte[9]` 充电态 |
+| SONiX | `FF60:0061`，33 字节 | `00 20 01 … sum` | `byte[4]` |
+| Semico | `FF02:0002`，65 字节 | `00 AA 55 CC 33 0E` | `byte[6]`，`byte[7]` 在线态 |
+| CHERRY | `FF1C:0092`，64 字节 | `04 crc 1A 03 00 00 55` | `byte[8]`，`byte[9]` 供电 |
+| MCHOSE 鼠标 | `FF01:0001`，feature 65 | `12 F9`（载荷整段取反） | 取反后 `p[9]` |
+| 雷蛇 | 91 字节 feature | class `07` id `80` | `args[1]` ×100/255 |
+| 罗技 HID++ | `FF00:0001/0002` | 特性 `0x1004` → `0x1000` → `0x1001` | 见下 |
+| 荣源双槽 | `FFFF:0002`，feature | `00 F7 00 …` | `[2]` 键盘、`[3]` 鼠标 |
 
-已实现的协议族：Compx/AULA（`13 4A`）、Telink（`05 24 FA 48`）、
-ATK 私有（`0x08` / `FF05` 64 字节）。同方案的键鼠插上就能读，不需要重新编译。
+### 识别链
 
-未列出的型号不代表不能用：探针命中就会显示电量，只是没有逐个型号验证过。
-反过来说，探针打不中的型号（例如松翰 Sonix 方案的磁轴键盘，厂商通道只写不回）
-读不到电量，属固件限制，不是程序缺陷。
+识别不依赖写死的 VID/PID，五级判定，任何一级命中就绑定：
+
+1. **声明式规则** — `protocols.json`（你的型号优先，可覆盖内置判断）
+2. **罗技 HID++** — 按 VID 分组，一个接收器挂在序号 1..6 的多台设备逐个认领
+3. **已知型号 / 雷蛇 PID 表 / 荣源接收器表** — 精确 `VID:PID` 或产品名关键字
+4. **学习缓存** — `%LOCALAPPDATA%\BatteryTray\devices.txt`，上次的结论直接用
+5. **协议探针** — 直接发只读电量帧，收到合法应答就认，结论写回缓存
+
+未列出的型号不代表不能用：探针命中就会显示电量。反过来说，探针打不中的
+（厂商通道只写不回、或走蓝牙但系统没缓存电量）读不到，属固件限制。
 
 ## 从源码构建
 
@@ -102,6 +131,7 @@ cargo build --release
 | `BatteryTray.exe --scan` | `scan_bt.txt` | 列出全部 HID 接口（VID:PID / usage / 长度 / 产品名）＋识别结果＋内置型号表 |
 | `BatteryTray.exe --probe` | `probe_raw.txt` | 对候选接口逐族发只读帧，输出原始应答，用来定位新协议 |
 | `BatteryTray.exe --bt` | `bt.txt` | 蓝牙设备电量＋SetupAPI 通道自检（区分「没有蓝牙设备」和「程序读不到」） |
+| `BatteryTray.exe --rules` | `rules.txt` | 列出 `protocols.json` 的加载路径与每条规则（加型号先看这个） |
 | `BatteryTray.exe --kbraw` | `kbraw.txt` | 连续读键盘应答，核对电量字段可信度 |
 | `BatteryTray.exe --kbcmd 0x05` | `kbcmd.txt` | 向键盘发任意只读命令并打印应答 |
 
@@ -115,51 +145,118 @@ cargo build --release
 
 ## 适配新设备
 
-三步，前两步不用改代码：
+三种方式，从「不改代码」到「写协议」。
 
-```bash
-# 1. 插上接收器，看能不能自动认出来
-BatteryTray.exe --scan      # 看 scan_bt.txt 的「识别结果」
+### 1. `protocols.json` —— 加型号不重新编译
 
-# 2. 没认出来就抓报文
-BatteryTray.exe --probe     # 看 probe_raw.txt 里哪一族有应答
+适合「发一包请求、电量在回复的某个字节」的协议，覆盖绝大多数国产 2.4G 键鼠。
+程序启动时读两个位置，后读到的同型号规则覆盖前面的：
+
+- exe 同目录的 `protocols.json`（源码运行时是项目根目录，仓库里有 `protocols.example.json`）
+- `%LOCALAPPDATA%\BatteryTray\protocols.json`
+
+```json
+{
+  "rules": [
+    {
+      "name": "某品牌 X1 键盘", "slot": "keyboard",
+      "vid": "3554", "pid": "FA09", "usage_page": "FF02",
+      "mode": "output", "report_length": 20,
+      "request": "13 4A 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 55",
+      "expect": {"0": "13", "1": "CA"},
+      "level_offset": 5, "charging_offset": 6, "charging_mask": 16,
+      "verified": false
+    }
+  ]
+}
 ```
 
-3. 认出来了但名字显示成「键盘/鼠标」——把型号补进 `src/profiles.rs` 的 `PROFILES`：
+| 字段 | 含义 |
+| --- | --- |
+| `vid` / `pid` | 十六进制；`pid` 省略 = 同 VID 全认 |
+| `usage_page` | `--scan` 里看到的 page；省略 = 该型号所有接口都试 |
+| `mode` | `output`（写 Output Report 等 Input 回复）/ `feature`（SetFeature 后 GetFeature） |
+| `report_length` | 请求补齐长度；省略 = 20（output）/ 65（feature） |
+| `request` | 请求报文，十六进制、空格分隔，第 0 字节是 Report ID |
+| `expect` | 回复过滤 `{下标: 期望值}`，只认符合的那条（防止收到厂商软件的包） |
+| `level_offset` | 电量字节下标（从 Report ID 算第 0 个） |
+| `scale` / `level_max` | 电量 = 字节 × scale；超过 level_max 视为无效 |
+| `charging_offset` / `charging_mask` | 充电位字节与位掩码 |
+| `verified` | 是否实机验证过，只影响名单标注 |
+
+改完 `BatteryTray.exe --rules` 确认被读到，再 `--read` 看读数。
+
+### 2. 认得出、但名字显示成「键盘 / 鼠标」
+
+把型号补进 `src/profiles.rs` 的 `PROFILES`：
 
 ```rust
 Profile {
-    name: "MINI60HE",
-    full: "狼蛛 AULA MINI60HE 三模磁轴键盘",
+    name: "V75X",
+    full: "ATK V75X 键盘",
     slot: Slot::Keyboard,
-    proto: Proto::Compx,
-    ids: &[],                       // 不知道就留空，靠产品名 + 探针
-    hints: &["mini60", "aula", "狼蛛"],
-    note: "同 Compx/AULA 协议系",
-},
+    proto: Proto::AtkV75,
+    ids: &[(0x320F, 0x5088), (0x320F, 0x5055)],
+    hints: &["v75x"],
+    note: "协议按参考项目真机记录",
+    verified: false,          // 真机读到过再改 true
+}
 ```
 
-4. 探针也没应答 → 说明是新的协议族，在 `Proto` 里加变体并实现读函数
-   （参考 `read_compx` / `read_telink`），提 PR 时**附上 `probe_raw.txt` 原文**。
+### 3. 全新协议族
 
-设备枚举在 `src/hid.rs` 的 `enumerate()`，识别与协议在 `src/profiles.rs`，
-刷新循环在 `main.rs` 的 `refresh_once()`。
+在 `Proto` 加变体 → 写 `read_xxx` → 在 `read()` 里接上 → 在 `probe()` 里加识别条件。
+提 PR 时**附上 `--probe` 的 `probe_raw.txt` 原文**，否则没法判断偏移对不对。
+
+诊断顺序：
+
+```bash
+BatteryTray.exe --scan     # 1. 看接口：VID:PID / page / 长度 / 产品名
+BatteryTray.exe --read     # 2. 看现有协议能不能直接读（read.txt 含原始应答）
+BatteryTray.exe --probe    # 3. 认不出：逐族发只读帧，看哪一族有应答
+BatteryTray.exe --feat     # 4. feature 通道：全 Report ID 扫一遍
+BatteryTray.exe --sniff    # 5. 被动监听（期间摇鼠标 / 敲键盘），看有没有主动推送的电量
+```
 
 ## 已知限制
 
 - 只支持 Windows 10 / 11（蓝牙通道需要 1709 及以上）
-- 协议层实测的只有 X99 V2 与 G04；MINI60HE 与蜻蜓 A9 走的是同一套判定与探针，
-  需要在实机上确认一次（`--scan` + `--probe`）
-- 依赖接收器暴露 vendor 定义报表；只有蓝牙连接时才走系统电量属性
-- 键盘休眠时首帧会丢，探针失败后有 60 秒冷却再重试
-- 只做「一键盘一鼠标」两个槽位，同类型多设备只取第一个
+- 结构上只有「一键盘一鼠标」两个槽位；同类多设备只取第一个，同一接收器上的
+  第二只鼠标不会单独显示
+- 罗技、雷蛇、荣源、SONiX、Semico、MCHOSE、CHERRY、ATK 这批协议按参考项目的
+  真机记录实现，本机没有同款硬件，**首次读数请用 `--read` 核对**，对不上就开 issue
+- 雷蛇部分型号与厂商 Synapse 抢同一条 feature 通道，Synapse 开着时偶尔读不到
+- 设备休眠时读不到，卡片沿用上次读数；探针失败后有 60 秒冷却再试
+- `protocols.json` 只支持「一包请求、一包应答」，需要多步握手 / 校验链的协议仍要写代码
 
 ## 路线图
 
 - [x] 键鼠型号适配（型号表 + 产品名 + 协议探针三级识别）
 - [x] 蓝牙设备电量获取方案（DEVPKEY_Bluetooth_Battery）
+- [x] 声明式协议表（protocols.json），加型号不用重新编译
+- [x] 罗技 HID++ / 雷蛇 / 荣源双槽 / SONiX / Semico / CHERRY / MCHOSE / ATK 协议族
 - [ ] 卡片跟随系统深浅色主题
 - [ ] 支持 3 台以上设备
+- [ ] 标准 HID 电量字段兜底（usage `0x06:0x20` / `0x85:0x65`）
+- [ ] 雷柏 VT 系列的被动推送采集
+
+## 协议来源与致谢
+
+各厂商的电量协议都是私有的，帧格式来自公开逆向成果、厂商网页驱动与本项目实机抓包：
+
+- **HID++ 1.0 / 2.0**：Logitech HID++ 规范草案、[Solaar](https://github.com/pwr-Solaar/Solaar)、
+  [HeadsetControl](https://github.com/Sapd/HeadsetControl)
+- **Razer**：[OpenRazer](https://github.com/openrazer/openrazer) 的 `razerkbd` / `razermouse` 驱动注释
+- **SONiX / Semico / CHERRY / MCHOSE / ATK / 荣源 / 罗技 G435 等**：
+  [Wireless-Device-Battery-Monitor-CN](https://github.com/fuyue521/Wireless-Device-Battery-Monitor-CN)
+  各驱动文件头的协议说明（其上游为 krisgfx9/Wireless-Device-Battery-Monitor，GPLv3）
+- 另参考：[HaloBattery](https://github.com/HeyOkay/HaloBattery)、
+  [Device-Battery-Info](https://github.com/PyFlat/Device-Battery-Info)、
+  [mchose-linux](https://github.com/alexfrih/mchose-linux)
+
+驱动分层、声明式设备表、「未实测」标注这套思路也来自上面这些项目。
+本项目的实现是独立写的 Rust 代码（手写 Win32 FFI、零第三方 crate），没有引入它们的源码；
+协议描述若有出入，欢迎带着 `probe_raw.txt` 纠正。
 
 ## 贡献
 

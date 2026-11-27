@@ -4,7 +4,9 @@ mod bt;
 mod canvas;
 mod ffi;
 mod hid;
+mod hidpp;
 mod profiles;
+mod rules;
 
 use canvas::{cov, sdf_round_rect, Surface};
 use ffi::*;
@@ -85,8 +87,8 @@ fn refresh_once() {
     let (kb_b, ms_b) = profiles::resolve(&devices);
     let now = unsafe { GetTickCount64() };
 
-    let mut kb_res = kb_b.as_ref().and_then(|b| profiles::read(b.proto, &b.path));
-    let mut ms_res = ms_b.as_ref().and_then(|b| profiles::read(b.proto, &b.path));
+    let mut kb_res = kb_b.as_ref().and_then(|b| profiles::read(b.proto, &b.path, b.alt.as_deref(), b.slot, b.sub));
+    let mut ms_res = ms_b.as_ref().and_then(|b| profiles::read(b.proto, &b.path, b.alt.as_deref(), b.slot, b.sub));
     let mut kb_bt = false;
     let mut ms_bt = false;
 
@@ -511,12 +513,25 @@ fn update_tray() {
 
 // ---------------- 悬浮卡片 ----------------
 
+/// 型号名可能很长（罗技 HID++ 会读回完整设备名），卡片上截到 22 个字符
+fn short_label(s: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i >= 22 {
+            out.push('…');
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn line_text(d: &DevState) -> String {
     let pct = match d.level {
         Some(l) => format!("{}%", l),
         None => "—".to_string(),
     };
-    format!("{}  {}", d.label, pct)
+    format!("{}  {}", short_label(&d.label), pct)
 }
 
 // ---------------- 字体 ----------------
@@ -1178,6 +1193,10 @@ fn main() {
     if args.iter().any(|a| a == "--probe") {
         let devices = hid::enumerate();
         let _ = std::fs::write("probe_raw.txt", profiles::probe_report(&devices));
+        return;
+    }
+    if args.iter().any(|a| a == "--rules") {
+        let _ = std::fs::write("rules.txt", rules::report());
         return;
     }
     if args.iter().any(|a| a == "--read") {

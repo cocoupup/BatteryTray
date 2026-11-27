@@ -10,6 +10,8 @@ pub struct HidPath {
     pub usage_page: u16,
     pub usage: u16,
     pub in_len: u16,
+    /// 输出报表长度（0 表示只读接口，无法写命令）
+    pub out_len: u16,
     /// Feature 报表长度（0 表示该接口不支持 feature report）
     pub feat_len: u16,
     /// 设备产品名（HidD_GetProductString），用于按型号识别新设备
@@ -47,7 +49,7 @@ fn open_path(path: &[u16], access: u32, flags: u32) -> HANDLE {
     }
 }
 
-fn query_caps(path: &[u16]) -> Option<(u16, u16, u16, u16)> {
+fn query_caps(path: &[u16]) -> Option<(u16, u16, u16, u16, u16)> {
     let h = open_path(path, 0, 0);
     if h == INVALID_HANDLE_VALUE {
         return None;
@@ -61,7 +63,13 @@ fn query_caps(path: &[u16]) -> Option<(u16, u16, u16, u16)> {
         }
         CloseHandle(h);
         if ok {
-            Some((caps.UsagePage, caps.Usage, caps.InputReportByteLength, caps.FeatureReportByteLength))
+            Some((
+                caps.UsagePage,
+                caps.Usage,
+                caps.InputReportByteLength,
+                caps.OutputReportByteLength,
+                caps.FeatureReportByteLength,
+            ))
         } else {
             None
         }
@@ -121,7 +129,7 @@ pub fn enumerate() -> Vec<HidPath> {
             if !ok {
                 continue;
             }
-            let (page, usage, in_len, feat_len) = query_caps(&path).unwrap_or((0, 0, 0, 0));
+            let (page, usage, in_len, out_len, feat_len) = query_caps(&path).unwrap_or((0, 0, 0, 0, 0));
             out.push(HidPath {
                 path: path.clone(),
                 vid: attrs.VendorID,
@@ -129,6 +137,7 @@ pub fn enumerate() -> Vec<HidPath> {
                 usage_page: page,
                 usage,
                 in_len,
+                out_len,
                 feat_len,
                 product,
             });
@@ -260,6 +269,89 @@ pub fn get_feature(path: &[u16], id: u8, len: usize) -> Option<Vec<u8>> {
         } else {
             None
         }
+    }
+}
+
+/// 写一次 feature report（SetFeature）。仅用于「查询类」命令：
+/// 各厂商的 feature 通道有读写两类命令，写错一帧可能改掉 DPI / 灯效 / 配对，
+/// 因此这里只被各协议的只读查询帧调用。
+pub fn set_feature(path: &[u16], data: &[u8]) -> bool {
+    unsafe {
+        let mut h = open_path(path, GENERIC_READ | GENERIC_WRITE, 0);
+        if h == INVALID_HANDLE_VALUE {
+            h = open_path(path, GENERIC_WRITE, 0);
+        }
+        if h == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let ok = HidD_SetFeature(h, data.as_ptr() as *const c_void, data.len() as u32);
+        CloseHandle(h);
+        ok != 0
+    }
+}
+
+/// 只发一帧，然后在 deadline 内等匹配的 input report。
+/// 与 `exchange` 的区别：不重发。适合「发一次、设备自己回」的协议（HID++ / Razer / Semico 等），
+/// 避免重发把设备的应答节奏打乱（迟到的回包会被当成下一条请求的答案）。
+pub fn exchange1(
+    path: &[u16],
+    frame: &[u8],
+    accept: &dyn Fn(&[u8]) -> bool,
+    deadline_ms: u32,
+) -> Option<Vec<u8>> {
+    unsafe {
+        let h = open_path(path, GENERIC_READ | GENERIC_WRITE, FILE_FLAG_OVERLAPPED);
+        if h == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let ev = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
+        let mut rx = vec![0u8; 256];
+        let mut result = None;
+
+        let mut wo: OVERLAPPED = std::mem::zeroed();
+        let wev = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
+        wo.hEvent = wev;
+        // 异步句柄上 WriteFile 返回 0 只表示「已排队」（ERROR_IO_PENDING=997），不是失败：
+        // 必须等事件再取 GetOverlappedResult，否则每次都会在 0ms 直接放弃。
+        WriteFile(h, frame.as_ptr(), frame.len() as u32, ptr::null_mut(), &mut wo);
+        WaitForSingleObject(wev, 300);
+        let mut wrote = 0u32;
+        let write_ok = GetOverlappedResult(h, &mut wo, &mut wrote, 0) != 0;
+        CloseHandle(wev);
+
+        let start = GetTickCount64();
+        if write_ok {
+            loop {
+                let elapsed = (GetTickCount64() - start) as u32;
+                if elapsed >= deadline_ms {
+                    break;
+                }
+                let mut ro: OVERLAPPED = std::mem::zeroed();
+                ro.hEvent = ev;
+                let rb = ReadFile(h, rx.as_mut_ptr(), rx.len() as u32, ptr::null_mut(), &mut ro);
+                let budget = deadline_ms - elapsed;
+                let w = if rb != 0 { 0 } else { WaitForSingleObject(ev, budget) };
+                let mut got = 0u32;
+                if w == 0 {
+                    GetOverlappedResult(h, &mut ro, &mut got, 0);
+                } else {
+                    CancelIo(h);
+                    GetOverlappedResult(h, &mut ro, &mut got, 1);
+                }
+                if got > 0 {
+                    let slice = &rx[..got as usize];
+                    if accept(slice) {
+                        result = Some(slice.to_vec());
+                        break;
+                    }
+                } else if w != 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(ev);
+        CloseHandle(h);
+        result
     }
 }
 
