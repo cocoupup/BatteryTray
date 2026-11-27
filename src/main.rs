@@ -1180,6 +1180,79 @@ fn main() {
         let _ = std::fs::write("probe_raw.txt", profiles::probe_report(&devices));
         return;
     }
+    if args.iter().any(|a| a == "--read") {
+        let devices = hid::enumerate();
+        let report = profiles::read_report(&devices);
+        let _ = std::fs::write("read.txt", &report);
+        return;
+    }
+    if args.iter().any(|a| a == "--feat") {
+        let mut out = String::new();
+        out.push_str("BatteryTray feature report 扫描（只读，不改设备状态）
+");
+        out.push_str("==================================================
+");
+        for d in hid::enumerate() {
+            if d.feat_len == 0 || d.feat_len > 512 {
+                continue;
+            }
+            let hits = hid::scan_features(&d.path, d.feat_len as usize);
+            if hits.is_empty() {
+                continue;
+            }
+            out.push_str(&format!(
+                "
+== {:04X}:{:04X} page={:04X} usage={:04X} in={} feat={}  {}
+",
+                d.vid, d.pid, d.usage_page, d.usage, d.in_len, d.feat_len, d.product
+            ));
+            for (id, v) in hits {
+                let n = v.len().min(40);
+                out.push_str(&format!("  id {:02X} -> {:02X?}
+", id, &v[..n]));
+            }
+        }
+        out.push_str("
+说明：若某个 id 的应答里出现 0x01..0x64 之间且随电量变化的字节，那就是电量字段。
+");
+        let _ = std::fs::write("feat.txt", out);
+        return;
+    }
+    if args.iter().any(|a| a == "--sniff") {
+        let mut out = String::new();
+        out.push_str("BatteryTray input report 被动监听（只读，每接口 6 秒，最多 6 个接口）
+");
+        out.push_str("=====================================================
+");
+        out.push_str("重要：监听开始后请摇动鼠标 / 敲几下键盘，否则接收器不发包
+
+");
+        let mut n = 0;
+        for d in hid::enumerate() {
+            if d.usage_page < 0xFF00 || d.in_len < 8 || n >= 6 {
+                continue;
+            }
+            n += 1;
+            out.push_str(&format!(
+                "
+== {:04X}:{:04X} page={:04X} usage={:04X} in={}  {}
+",
+                d.vid, d.pid, d.usage_page, d.usage, d.in_len, d.product
+            ));
+            let pkts = hid::sniff(&d.path, 6);
+            if pkts.is_empty() {
+                out.push_str("  （6 秒内无数据；监听期间必须操作该设备）
+");
+            }
+            for (t, p) in pkts.iter().take(20) {
+                let k = p.len().min(40);
+                out.push_str(&format!("  +{:>5}ms  {:02X?}
+", t, &p[..k]));
+            }
+        }
+        let _ = std::fs::write("sniff.txt", out);
+        return;
+    }
     if args.iter().any(|a| a == "--bt") {
         let _ = std::fs::write("bt.txt", bt::report());
         return;

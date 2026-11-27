@@ -10,6 +10,8 @@ pub struct HidPath {
     pub usage_page: u16,
     pub usage: u16,
     pub in_len: u16,
+    /// Feature 报表长度（0 表示该接口不支持 feature report）
+    pub feat_len: u16,
     /// 设备产品名（HidD_GetProductString），用于按型号识别新设备
     pub product: String,
 }
@@ -45,7 +47,7 @@ fn open_path(path: &[u16], access: u32, flags: u32) -> HANDLE {
     }
 }
 
-fn query_caps(path: &[u16]) -> Option<(u16, u16, u16)> {
+fn query_caps(path: &[u16]) -> Option<(u16, u16, u16, u16)> {
     let h = open_path(path, 0, 0);
     if h == INVALID_HANDLE_VALUE {
         return None;
@@ -59,7 +61,7 @@ fn query_caps(path: &[u16]) -> Option<(u16, u16, u16)> {
         }
         CloseHandle(h);
         if ok {
-            Some((caps.UsagePage, caps.Usage, caps.InputReportByteLength))
+            Some((caps.UsagePage, caps.Usage, caps.InputReportByteLength, caps.FeatureReportByteLength))
         } else {
             None
         }
@@ -119,7 +121,7 @@ pub fn enumerate() -> Vec<HidPath> {
             if !ok {
                 continue;
             }
-            let (page, usage, in_len) = query_caps(&path).unwrap_or((0, 0, 0));
+            let (page, usage, in_len, feat_len) = query_caps(&path).unwrap_or((0, 0, 0, 0));
             out.push(HidPath {
                 path: path.clone(),
                 vid: attrs.VendorID,
@@ -127,6 +129,7 @@ pub fn enumerate() -> Vec<HidPath> {
                 usage_page: page,
                 usage,
                 in_len,
+                feat_len,
                 product,
             });
         }
@@ -258,4 +261,59 @@ pub fn get_feature(path: &[u16], id: u8, len: usize) -> Option<Vec<u8>> {
             None
         }
     }
+}
+
+/// 被动监听 input report：不改设备状态，只看接收器主动上报了什么。
+/// 用于寻找「电量就在数据包里」的型号——动一下鼠标/敲一下键盘，包里字段会变。
+pub fn sniff(path: &[u16], seconds: u32) -> Vec<(u32, Vec<u8>)> {
+    let mut out = Vec::new();
+    unsafe {
+        let h = open_path(path, GENERIC_READ, FILE_FLAG_OVERLAPPED);
+        if h == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let ev = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
+        let mut rx = vec![0u8; 512];
+        let start = GetTickCount64();
+        while (GetTickCount64() - start) < seconds as u64 * 1000 {
+            let mut ro: OVERLAPPED = std::mem::zeroed();
+            ro.hEvent = ev;
+            let rb = ReadFile(h, rx.as_mut_ptr(), rx.len() as u32, ptr::null_mut(), &mut ro);
+            let w = if rb != 0 { 0 } else { WaitForSingleObject(ev, 900) };
+            let mut got = 0u32;
+            if w == 0 {
+                GetOverlappedResult(h, &mut ro, &mut got, 0);
+            } else {
+                CancelIo(h);
+                GetOverlappedResult(h, &mut ro, &mut got, 1);
+            }
+            if got > 0 {
+                let t = (GetTickCount64() - start) as u32;
+                out.push((t, rx[..got as usize].to_vec()));
+                if out.len() >= 40 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(ev);
+        CloseHandle(h);
+    }
+    out
+}
+
+/// 扫描 feature report：ID 0x00..0xFF，返回非全零的应答。
+/// feature 读取是只读操作，不会改动设备状态或配置。
+pub fn scan_features(path: &[u16], len: usize) -> Vec<(u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    if len == 0 || len > 512 {
+        return out;
+    }
+    for id in 0u8..=0xFF {
+        if let Some(v) = get_feature(path, id, len) {
+            if v.iter().skip(1).any(|x| *x != 0) {
+                out.push((id, v));
+            }
+        }
+    }
+    out
 }
