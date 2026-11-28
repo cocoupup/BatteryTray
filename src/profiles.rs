@@ -402,15 +402,18 @@ fn profile_of(d: &HidPath) -> Option<&'static Profile> {
 
 // ---------------- 协议读取 ----------------
 
+/// 锂电开路电压 → 剩余电量。与 `hidpp::lithium_percent` 共用同一张表。
+/// 旧表把 3.7 V 记成 50%，但 3.7 V 在负载下通常只剩 20% 左右，
+/// 会出现「显示一半、几分钟后直接关机」。低端必须保守，读不准也要提前报警。
 fn percent_from_mv(mv: i32) -> u8 {
-    const MV: [i32; 9] = [4200, 4100, 4000, 3900, 3800, 3700, 3500, 3400, 3200];
-    const PCT: [u8; 9] = [100, 90, 80, 70, 60, 50, 40, 30, 20];
+    const MV: [i32; 13] = [4186, 4067, 3989, 3922, 3859, 3811, 3778, 3751, 3717, 3671, 3646, 3579, 3500];
+    const PCT: [u8; 13] = [100, 90, 80, 70, 60, 50, 40, 30, 20, 10, 5, 2, 0];
     for i in 0..MV.len() {
         if mv >= MV[i] {
             return PCT[i];
         }
     }
-    10
+    0
 }
 
 /// Compx / AULA 系电量查询。
@@ -1623,5 +1626,15 @@ mod tests {
     fn atk_anchor_rejects_noise() {
         assert!(atk_anchor(&[0, 1, 2, 3]).is_none());
         assert!(atk_anchor(&[]).is_none());
+    }
+
+    #[test]
+    fn lithium_curve_is_conservative_at_low_end() {
+        assert_eq!(percent_from_mv(4286), 100);
+        assert_eq!(percent_from_mv(4100), 90);
+        assert_eq!(percent_from_mv(3800), 40);
+        assert_eq!(percent_from_mv(3700), 10);
+        assert_eq!(percent_from_mv(3500), 0);
+        assert_eq!(percent_from_mv(3300), 0);
     }
 }

@@ -40,6 +40,22 @@ struct Snapshot {
     ms: DevState,
 }
 
+/// 墙钟毫秒。`updated` 会写进 last.txt，必须跨重启仍然可比；
+/// GetTickCount64 每次开机归零，旧值会比新值大，被当成「刚刚更新」。
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 超过这个时间没有成功读数，卡片把百分比标成「?」，不让旧值冒充实时值。
+const STALE_MS: u64 = 5 * 60 * 1000;
+
+fn is_stale(d: &DevState, now: u64) -> bool {
+    d.level.is_some() && now.saturating_sub(d.updated) > STALE_MS
+}
+
 static SNAP: OnceLock<Mutex<Snapshot>> = OnceLock::new();
 static TX: OnceLock<Mutex<Option<Sender<()>>>> = OnceLock::new();
 
@@ -85,7 +101,7 @@ const MS_BT_HINTS: &[&str] = &["atk", "dragonfly", "蜻蜓"];
 fn refresh_once() {
     let devices = hid::enumerate();
     let (kb_b, ms_b) = profiles::resolve(&devices);
-    let now = unsafe { GetTickCount64() };
+    let now = now_ms();
 
     let mut kb_res = kb_b.as_ref().and_then(|b| profiles::read(b.proto, &b.path, b.alt.as_deref(), b.slot, b.sub));
     let mut ms_res = ms_b.as_ref().and_then(|b| profiles::read(b.proto, &b.path, b.alt.as_deref(), b.slot, b.sub));
@@ -353,7 +369,7 @@ fn debug_dump() {
             s.ms.level.or(Some(80)),
         )
     };
-    let icon_surf = icon_surface(kb, ms);
+    let icon_surf = icon_surface([(kb, false), (ms, false)]);
     write_bmp("icon_debug.bmp", (236, 240, 246), &icon_surf, 12);
     trace("icon written");
     let _ = std::fs::write("probe_debug.txt", txt);
@@ -383,10 +399,20 @@ fn taskbar_is_light() -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn battery_glyph(c: &mut Surface, x: f32, y: f32, w: f32, h: f32, level: Option<u8>, base: (u8, u8, u8), fill: (u8, u8, u8)) {
+fn battery_glyph(c: &mut Surface, x: f32, y: f32, w: f32, h: f32, level: Option<u8>, stale: bool, base: (u8, u8, u8), fill: (u8, u8, u8)) {
     let r = h * 0.28;
     c.fill_round_rect(x, y, w, h, r, base, 1.0, f32::MAX);
     if let Some(lv) = level {
+        // 数据过期时把填充调灰，避免「一半电量」的旧值看起来仍然可靠
+        let fill = if stale {
+            (
+                ((fill.0 as u16 * 55 + base.0 as u16 * 45) / 100) as u8,
+                ((fill.1 as u16 * 55 + base.1 as u16 * 45) / 100) as u8,
+                ((fill.2 as u16 * 55 + base.2 as u16 * 45) / 100) as u8,
+            )
+        } else {
+            fill
+        };
         let inner_x = x + h * 0.13;
         let inner_w = w - h * 0.26;
         let px = inner_x + inner_w * (lv as f32 / 100.0);
@@ -394,7 +420,7 @@ fn battery_glyph(c: &mut Surface, x: f32, y: f32, w: f32, h: f32, level: Option<
     }
 }
 
-fn icon_surface(level_kb: Option<u8>, level_ms: Option<u8>) -> Surface {
+fn icon_surface(states: [(Option<u8>, bool); 2]) -> Surface {
     unsafe {
         let size = GetSystemMetrics(SM_CXSMICON).max(16) as f32;
         let light = taskbar_is_light();
@@ -416,9 +442,9 @@ fn icon_surface(level_kb: Option<u8>, level_ms: Option<u8>) -> Surface {
         let y0 = ((n - total_h) / 2.0).round() * ss;
         let (bw, bh, nw, nh, gp) = (body_w * ss, body_h * ss, nub_w * ss, nub_h * ss, gap * ss);
 
-        for (i, level) in [level_kb, level_ms].iter().enumerate() {
+        for (i, (level, stale)) in states.iter().enumerate() {
             let y = y0 + i as f32 * (bh + gp);
-            battery_glyph(&mut c, x0, y, bw, bh, *level, base, fill);
+            battery_glyph(&mut c, x0, y, bw, bh, *level, *stale, base, fill);
             c.fill_round_rect(x0 + bw - ss * 0.5, y + (bh - nh) / 2.0, nw + ss * 0.5, nh, nh * 0.35, base, 1.0, f32::MAX);
         }
 
@@ -446,8 +472,8 @@ fn icon_surface(level_kb: Option<u8>, level_ms: Option<u8>) -> Surface {
     }
 }
 
-fn build_icon(level_kb: Option<u8>, level_ms: Option<u8>) -> HICON {
-    let c = icon_surface(level_kb, level_ms);
+fn build_icon(states: [(Option<u8>, bool); 2]) -> HICON {
+    let c = icon_surface(states);
     c.to_icon()
 }
 
@@ -461,7 +487,7 @@ fn add_tray() {
         nid.uID = 1;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         nid.uCallbackMessage = WM_TRAY;
-        nid.hIcon = if ICON.is_null() { build_icon(None, None) } else { ICON };
+        nid.hIcon = if ICON.is_null() { build_icon([(None, false), (None, false)]) } else { ICON };
         Shell_NotifyIconW(NIM_ADD, &mut nid);
         nid.uVersion = NOTIFYICON_VERSION_4;
         Shell_NotifyIconW(NIM_SETVERSION, &mut nid);
@@ -495,7 +521,12 @@ fn cursor_in_icon() -> bool {
 fn update_tray() {
     unsafe {
         let s = snap().lock().unwrap();
-        let icon = build_icon(if s.kb.present { s.kb.level } else { None }, if s.ms.present { s.ms.level } else { None });
+        let now = now_ms();
+        let state = |d: &DevState| {
+            let stale = is_stale(d, now);
+            (if d.present { d.level } else { None }, stale)
+        };
+        let icon = build_icon([state(&s.kb), state(&s.ms)]);
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = TRAY_HWND;
@@ -527,7 +558,9 @@ fn short_label(s: &str) -> String {
 }
 
 fn line_text(d: &DevState) -> String {
+    let stale = is_stale(d, now_ms());
     let pct = match d.level {
+        Some(l) if stale => format!("{}%?", l),
         Some(l) => format!("{}%", l),
         None => "—".to_string(),
     };
@@ -1106,6 +1139,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         (ax, ay)
                     };
                     show_card(anchor.0, anchor.1);
+                    request_refresh();
                 }
                 NIN_POPUPCLOSE => hide_card(),
                 NIN_SELECT | WM_LBUTTONUP => {
@@ -1144,14 +1178,8 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let cx = (ICON_RECT[0] + ICON_RECT[2]) / 2;
                 let top = ICON_RECT[1];
                 show_card(cx, top);
-                let now = GetTickCount64();
-                let stale = {
-                    let s = snap().lock().unwrap();
-                    now.saturating_sub(s.kb.updated) > 60_000 || now.saturating_sub(s.ms.updated) > 60_000
-                };
-                if stale {
-                    request_refresh();
-                }
+                // 每次悬停都立刻抓一次，不要等 30 s 轮询窗口
+                request_refresh();
             } else if !over && CARD_VISIBLE {
                 hide_card();
             }
@@ -1396,13 +1424,25 @@ fn main() {
             save_state();
             PostMessageW(hwnd_val as HWND, WM_REFRESHED, 0, 0);
             // 数据都新鲜时低频轮询；有设备没读到就高频重试（键盘一按就醒来）
-            let now = GetTickCount64();
+            let now = now_ms();
             let fresh = {
                 let s = snap().lock().unwrap();
                 let ok = |d: &DevState| d.level.is_some() && now.saturating_sub(d.updated) < 120_000;
                 ok(&s.kb) && ok(&s.ms)
             };
-            let wait = if fresh { 30 } else { 5 };
+            // 放电时 10 s 一轮，电量掉得快时更早看到变化；充电/空闲 30 s 够用
+            let discharging = {
+                let s = snap().lock().unwrap();
+                let d = |x: &DevState| x.present && x.level.is_some() && !x.charging;
+                d(&s.kb) || d(&s.ms)
+            };
+            let wait = if !fresh {
+                5
+            } else if discharging {
+                10
+            } else {
+                30
+            };
             let _ = rx.recv_timeout(std::time::Duration::from_secs(wait));
         });
 
@@ -1414,5 +1454,21 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_only_after_five_minutes() {
+        let mut d = DevState::new("G04");
+        d.level = Some(50);
+        d.updated = 1_000_000;
+        assert!(!is_stale(&d, 1_000_000 + 299_999));
+        assert!(is_stale(&d, 1_000_000 + 300_001));
+        d.level = None;
+        assert!(!is_stale(&d, 9_999_999_999));
     }
 }
