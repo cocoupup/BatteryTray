@@ -88,6 +88,9 @@ v1.3.0 起按协议族适配，不再逐个型号写死，同方案的键鼠插�
 
 二、不确定协议就抓报文，把产物发到 GitHub Issue：
 
+   没有 GitHub 账号：打开腾讯文档收集表直接上传，不用注册
+   https://docs.qq.com/form/page/DV0tycVFadE14ZXhK
+
   BatteryTray.exe --read     生成 read.txt       两个槽位各读一次，含原始应答
   BatteryTray.exe --scan     生成 scan_bt.txt    所有 HID 设备 + 识别结果
   BatteryTray.exe --probe    生成 probe_raw.txt  逐族原始报文（提 Issue 时附上）
