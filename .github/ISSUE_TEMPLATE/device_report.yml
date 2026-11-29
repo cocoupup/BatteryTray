@@ -1,0 +1,79 @@
+name: 设备适配 / 读不到电量
+description: 某个键盘或鼠标不显示电量、型号显示不对
+title: "[设备] "
+labels: ["device"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        先跑 `BatteryTray.exe --scan`、`--read`、`--probe`，把生成的三个 txt 拖进下面的输入框。
+        不用会写代码，有原始报文就能适配。
+  - type: input
+    id: model
+    attributes:
+      label: 设备型号
+      placeholder: 例如 ATK V75X、VGN N75 PRO、罗技 G304
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 设备类型
+      options:
+        - 键盘
+        - 鼠标
+        - 键鼠套装 / 一个接收器带两个设备
+    validations:
+      required: true
+  - type: dropdown
+    id: link
+    attributes:
+      label: 连接方式
+      options:
+        - 2.4G 接收器
+        - 蓝牙
+        - USB 有线
+        - 不确定
+    validations:
+      required: true
+  - type: input
+    id: ids
+    attributes:
+      label: 接收器 VID:PID
+      description: 从 scan_bt.txt 里抄，例如 320F:5088
+      placeholder: 0000:0000
+  - type: textarea
+    id: symptom
+    attributes:
+      label: 现在显示什么
+      description: 卡片上是「—」、型号不对，还是电量明显不准？厂商驱动显示多少？
+      placeholder: 卡片显示 V75X —；厂商驱动显示 87%
+    validations:
+      required: true
+  - type: textarea
+    id: scan
+    attributes:
+      label: scan_bt.txt
+      description: 把文件拖进来，或粘贴全文
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: probe
+    attributes:
+      label: probe_raw.txt（能跑就跑）
+      description: 认不出协议时最关键；把文件拖进来或粘贴全文
+      render: text
+  - type: textarea
+    id: read
+    attributes:
+      label: read.txt
+      description: 已有协议命中时附上原始应答
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: BatteryTray 版本
+      placeholder: v1.3.3
+    validations:
+      required: true

@@ -219,6 +219,18 @@ BatteryTray.exe --feat     # 4. feature 通道：全 Report ID 扫一遍
 BatteryTray.exe --sniff    # 5. 被动监听（期间摇鼠标 / 敲键盘），看有没有主动推送的电量
 ```
 
+## 参与共建
+
+一个人的硬件和精力有限，这个项目最缺的是「你手上的那只键鼠」：
+
+- **读不到电量 / 型号不对**：按[设备适配模板](.github/ISSUE_TEMPLATE/device_report.yml)提交
+  `scan_bt.txt` + `probe_raw.txt`，不用会写代码
+- **会写 Rust**：协议族、深浅色主题、多设备槽位都在路线图里，先开 issue 认领
+- **会写 `protocols.json`**：一条规则就能加一个型号，见上面「自己的型号不在列表里」
+- **只是路过**：点个 Star，把 issue 转给用同款设备的人，也能让需要的人找到它
+
+提交前看 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
 ## 已知限制
 
 - 只支持 Windows 10 / 11（蓝牙通道需要 1709 及以上）
@@ -240,6 +252,7 @@ BatteryTray.exe --sniff    # 5. 被动监听（期间摇鼠标 / 敲键盘），
 - [ ] 支持 3 台以上设备
 - [ ] 标准 HID 电量字段兜底（usage `0x06:0x20` / `0x85:0x65`）
 - [ ] 雷柏 VT 系列的被动推送采集
+- [x] 贡献指南、设备报告模板、PR 模板
 
 ## 协议来源与致谢
 

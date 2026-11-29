@@ -1,0 +1,53 @@
+name: 功能异常
+description: 电量读错、托盘图标/卡片异常、崩溃或卡顿
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: BatteryTray 版本
+      placeholder: v1.3.3
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows 版本
+      placeholder: Windows 11 24H2
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: 设备型号
+      placeholder: 接收器 VID:PID + 型号
+    validations:
+      required: true
+  - type: textarea
+    id: expect
+    attributes:
+      label: 期望行为
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为
+      description: 截图最直观；文字请写清卡片显示、托盘图标、是否刚重启
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 插上接收器
+        2. 运行 BatteryTray.exe --read
+        3. ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: read.txt / scan_bt.txt
+      description: 能附就附，拖文件或粘贴全文
+      render: text
