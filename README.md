@@ -11,7 +11,7 @@ Windows 自带的电池图标只管笔记本，无线键盘和鼠标还剩多少
 
 ![演示](docs/demo.gif)
 
-![界面截图](docs/screenshot.png)
+![界面截图](docs/screenshot-2026-11-29.png)
 
 ## 特性
 
@@ -292,3 +292,4 @@ Issue 和 PR 都欢迎。没有 GitHub 账号？[腾讯文档收集表](https://
 ---
 
 如果这个小工具帮你省了一次"游戏打到一半断连"，点个 Star 就够了。
+
