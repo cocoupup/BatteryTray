@@ -231,8 +231,8 @@ BatteryTray.exe --sniff    # 5. 被动监听（期间摇鼠标 / 敲键盘），
   `scan_bt.txt` + `probe_raw.txt`，不用会写代码
 - **想聊天 / 问配置**：去 [Discussions](https://github.com/cocoupup/BatteryTray/discussions)
   的「使用交流」；设备适配讨论在「设备适配」分类
-- **没有 GitHub 账号**：[腾讯文档收集表](https://docs.qq.com/form/page/DV0tycVFadE14ZXhK)直接填；
-  QQ 群 / 邮箱等方式见 [FEEDBACK.md](FEEDBACK.md)
+- **没有 GitHub 账号**：[腾讯文档收集表](https://docs.qq.com/form/page/DV0tycVFadE14ZXhK)直接填，
+  或加 QQ 群 `1020635872`；详见 [FEEDBACK.md](FEEDBACK.md)
 - **会写 Rust**：协议族、深浅色主题、多设备槽位都在路线图里，先开 issue 认领
 - **会写 `protocols.json`**：一条规则就能加一个型号，见上面「自己的型号不在列表里」
 - **只是路过**：点个 Star，把 issue 转给用同款设备的人，也能让需要的人找到它
@@ -282,7 +282,8 @@ BatteryTray.exe --sniff    # 5. 被动监听（期间摇鼠标 / 敲键盘），
 
 ## 贡献
 
-Issue 和 PR 都欢迎。提 PR 前请确认 `cargo build --release` 能过，代码风格保持一致（无第三方依赖这条要守住）。
+Issue 和 PR 都欢迎。没有 GitHub 账号？[腾讯文档收集表](https://docs.qq.com/form/page/DV0tycVFadE14ZXhK)
+或 QQ 群 `1020635872`。提 PR 前请确认 `cargo build --release` 能过，代码风格保持一致（无第三方依赖这条要守住）。
 
 ## License
 
