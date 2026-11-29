@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.png" width="120" alt="BatteryTray logo"></p>
+
 # BatteryTray
 
 **任务栏里的键鼠电量：两块电池，一眼看清。**

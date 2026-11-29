@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="BatteryTray logo">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#11504F"/>
+      <stop offset="0.55" stop-color="#0B3236"/>
+      <stop offset="1" stop-color="#071E21"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.22" cy="0.14" r="0.75">
+      <stop offset="0" stop-color="#3FA58F" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#3FA58F" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fillTop" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#C8FBEA"/>
+      <stop offset="1" stop-color="#6ADDBB"/>
+    </linearGradient>
+    <linearGradient id="fillBottom" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#A9F2DB"/>
+      <stop offset="1" stop-color="#4FC7A6"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#glow)"/>
+  <rect x="17.5" y="17.5" width="477" height="477" rx="110.5" fill="none"
+        stroke="#9FF0D2" stroke-opacity="0.12" stroke-width="3"/>
+
+  <!-- keyboard battery, 82% -->
+  <rect x="120" y="138" width="248" height="104" rx="30"
+        fill="#8FE3C8" fill-opacity="0.10"
+        stroke="#8FE3C8" stroke-opacity="0.28" stroke-width="2.5"/>
+  <rect x="129" y="147" width="188.6" height="86" rx="23" fill="url(#fillTop)"/>
+  <rect x="365" y="167" width="26" height="46" rx="12"
+        fill="#8FE3C8" fill-opacity="0.28"/>
+
+  <!-- mouse battery, 56% -->
+  <rect x="120" y="270" width="248" height="104" rx="30"
+        fill="#8FE3C8" fill-opacity="0.10"
+        stroke="#8FE3C8" stroke-opacity="0.28" stroke-width="2.5"/>
+  <rect x="129" y="279" width="128.8" height="86" rx="23" fill="url(#fillBottom)"/>
+  <rect x="365" y="299" width="26" height="46" rx="12"
+        fill="#8FE3C8" fill-opacity="0.28"/>
+</svg>
