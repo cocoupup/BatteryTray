@@ -400,6 +400,62 @@ fn profile_of(d: &HidPath) -> Option<&'static Profile> {
     None
 }
 
+/// 产品名只说明「是个接收器」时，型号只能靠 VID:PID 或协议判断。
+fn generic_product(name: &str) -> bool {
+    let mut rest = name.to_lowercase();
+    for w in [
+        "2.4g",
+        "wireless",
+        "receiver",
+        "dongle",
+        "usb",
+        "hid",
+        "composite",
+        "device",
+        "keyboard",
+        "mouse",
+        "gaming",
+        "nano",
+    ] {
+        rest = rest.replace(w, "");
+    }
+    rest.trim().is_empty()
+}
+
+/// 接收器 VID:PID 常被同厂多款型号共用（320F:5088 就有 ATK V75X、VGN N75 PRO）。
+/// 产品名已经说出别的型号时，不能再按 ID 叫成档案里的那一款。
+fn id_claim_ok(p: &Profile, name: &str) -> bool {
+    p.hints.is_empty()
+        || name.is_empty()
+        || generic_product(name)
+        || p.hints.iter().any(|h| name.contains(h))
+}
+
+/// 卡片短名：产品名能说出型号时以产品名为准，否则沿用档案名。
+fn product_label(d: &HidPath, slot: Slot) -> String {
+    const ALIASES: [(&str, &str); 2] = [("atk v75x", "V75X"), ("vgn n75 pro", "N75 PRO")];
+    let name = d.product.trim();
+    let low = name.to_lowercase();
+    if let Some((_, label)) = ALIASES.iter().find(|(key, _)| low.contains(key)) {
+        return (*label).to_string();
+    }
+    if name.is_empty() || generic_product(&low) {
+        return name_for(slot).to_string();
+    }
+    clean_product_name(name)
+}
+
+/// 去掉「2.4G Dongle」「Wireless Receiver」这类通用尾巴，卡片上只留型号。
+fn clean_product_name(name: &str) -> String {
+    let low = name.to_lowercase();
+    let cut = [" 2.4g", " wireless", " dongle", " receiver", " usb"]
+        .iter()
+        .filter_map(|t| low.find(t))
+        .min()
+        .unwrap_or(name.len());
+    name.get(..cut).unwrap_or(name).trim().to_string()
+}
+
 // ---------------- 协议读取 ----------------
 
 /// 锂电开路电压 → 剩余电量。与 `hidpp::lithium_percent` 共用同一张表。
@@ -959,8 +1015,9 @@ fn probe(d: &HidPath) -> Vec<(Slot, Proto, u8)> {
         return out;
     }
 
-    // FF1C:0092 —— CHERRY 与 ATK V75X 共用通道，先按 CHERRY 帧问，再按 V75X 帧问
-    if d.usage_page == 0xFF1C && d.usage == 0x0092 && d.in_len >= 32 {
+    // FF1C:0092 —— CHERRY 与 ATK V75X 共用通道，先按 CHERRY 帧问，再按 V75X 帧问。
+    // 读包只要 10 字节就够，报表长度不同的固件也给它一次机会。
+    if d.usage_page == 0xFF1C && d.usage == 0x0092 && d.in_len >= 10 {
         if read_cherry(&d.path).is_some() {
             out.push((Slot::Keyboard, Proto::Cherry, 0));
             return out;
@@ -1063,6 +1120,27 @@ fn place(kb: &mut Option<Binding>, ms: &mut Option<Binding>, b: Binding) -> bool
                 false
             }
         }
+    }
+}
+
+/// 型号认出来但协议没通时的占位名；同一型号有多条 collection 时留最长的那条。
+fn keep_model(
+    kb_model: &mut Option<(String, Vec<u16>, u16, u16, u16)>,
+    ms_model: &mut Option<(String, Vec<u16>, u16, u16, u16)>,
+    slot: Slot,
+    name: String,
+    d: &HidPath,
+) {
+    let slot_ref = match slot {
+        Slot::Keyboard => kb_model,
+        Slot::Mouse => ms_model,
+    };
+    let better = match &slot_ref {
+        None => true,
+        Some((_, _, _, _, l)) => d.in_len > *l,
+    };
+    if better {
+        *slot_ref = Some((name, d.path.clone(), d.vid, d.pid, d.in_len));
     }
 }
 
@@ -1222,19 +1300,22 @@ pub fn resolve(devices: &[HidPath]) -> (Option<Binding>, Option<Binding>) {
             }
         }
         if let Some(p) = profile_of(d) {
+            let name = d.product_lower();
+            if !id_claim_ok(p, &name) {
+                // 共用接收器 ID、产品名却是另一款：卡片先用真实型号占位，
+                // 协议交给第四轮探针，别把别的键盘硬套成档案里的型号。
+                keep_model(
+                    &mut kb_model,
+                    &mut ms_model,
+                    p.slot,
+                    product_label(d, p.slot),
+                    d,
+                );
+                continue;
+            }
             if !iface_ok(p.proto, d) {
                 // 同一型号会有多个 collection，取输入报表最长的那条作为占位
-                let slot_ref = match p.slot {
-                    Slot::Keyboard => &mut kb_model,
-                    Slot::Mouse => &mut ms_model,
-                };
-                let better = match &slot_ref {
-                    None => true,
-                    Some((_, _, _, _, l)) => d.in_len > *l,
-                };
-                if better {
-                    *slot_ref = Some((p.name.to_string(), d.path.clone(), d.vid, d.pid, d.in_len));
-                }
+                keep_model(&mut kb_model, &mut ms_model, p.slot, p.name.to_string(), d);
                 continue;
             }
             let already = match p.slot {
@@ -1268,6 +1349,10 @@ pub fn resolve(devices: &[HidPath]) -> (Option<Binding>, Option<Binding>) {
                 // HID++ 需要同组的另一条通道，交给第一轮，这里跳过
                 continue;
             }
+            // 共用 ID 的另一款型号：旧缓存里的协议不一定适用，交给探针重认
+            if profile_of(d).is_some_and(|p| !id_claim_ok(p, &d.product_lower())) {
+                continue;
+            }
             let b = make_binding(d, slot, proto, name_for(slot), sub);
             place(&mut kb, &mut ms, b);
         }
@@ -1280,15 +1365,14 @@ pub fn resolve(devices: &[HidPath]) -> (Option<Binding>, Option<Binding>) {
             if budget == 0 {
                 break;
             }
-            let bound = kb.as_ref().is_some_and(|b| b.path == d.path)
-                || ms.as_ref().is_some_and(|b| b.path == d.path);
-            if bound {
+            // 这个接收器已经占到一个槽位：它的其它 collection 不再探，避免
+            // 同一个 dongle 被同时认成键盘和鼠标。
+            let claimed = kb.as_ref().is_some_and(|b| b.vid == d.vid && b.pid == d.pid)
+                || ms.as_ref().is_some_and(|b| b.vid == d.vid && b.pid == d.pid);
+            if claimed {
                 continue;
             }
-            if probe_cooling(d.vid, d.pid) {
-                continue;
-            }
-            if profile_of(d).is_some() {
+            if !plausible(d) || probe_cooling(d.vid, d.pid) {
                 continue;
             }
             let hits = probe(d);
@@ -1297,7 +1381,7 @@ pub fn resolve(devices: &[HidPath]) -> (Option<Binding>, Option<Binding>) {
                 continue;
             }
             for (slot, proto, sub) in hits {
-                let b = make_binding(d, slot, proto, name_for(slot), sub);
+                let b = make_binding(d, slot, proto, &product_label(d, slot), sub);
                 if place(&mut kb, &mut ms, b) {
                     learn(d, slot, proto, sub);
                 }
@@ -1636,5 +1720,37 @@ mod tests {
         assert_eq!(percent_from_mv(3700), 10);
         assert_eq!(percent_from_mv(3500), 0);
         assert_eq!(percent_from_mv(3300), 0);
+    }
+
+    fn atk_receiver(product: &str) -> HidPath {
+        HidPath {
+            path: vec![0],
+            vid: 0x320F,
+            pid: 0x5088,
+            usage_page: 0xFF1C,
+            usage: 0x0092,
+            in_len: 32,
+            out_len: 32,
+            feat_len: 0,
+            product: product.to_string(),
+        }
+    }
+
+    /// 320F:5088 被多款 Evision 键盘共用，卡片名必须跟产品名走。
+    #[test]
+    fn shared_atk_receiver_uses_real_product_name() {
+        assert_eq!(product_label(&atk_receiver("ATK V75X 2.4G Dongle"), Slot::Keyboard), "V75X");
+        assert_eq!(product_label(&atk_receiver("VGN N75 PRO 2.4G Dongle"), Slot::Keyboard), "N75 PRO");
+        assert_eq!(product_label(&atk_receiver("ATK V75 Pro 2.4G Dongle"), Slot::Keyboard), "ATK V75 Pro");
+        assert_eq!(product_label(&atk_receiver("2.4G Wireless Receiver"), Slot::Keyboard), "键盘");
+    }
+
+    #[test]
+    fn shared_id_is_not_claimed_by_another_model() {
+        let v75 = PROFILES.iter().find(|p| p.name == "V75X").unwrap();
+        assert!(id_claim_ok(v75, "atk v75x 2.4g dongle"));
+        assert!(id_claim_ok(v75, "2.4g wireless receiver"));
+        assert!(!id_claim_ok(v75, "vgn n75 pro 2.4g dongle"));
+        assert!(!id_claim_ok(v75, "atk v75 pro 2.4g dongle"));
     }
 }
