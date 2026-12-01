@@ -48,6 +48,7 @@ Windows 自带的电池图标只管笔记本，无线键盘和鼠标还剩多少
 | --- | --- | --- | --- | --- |
 | 前行者 X99 V2 | 键盘 | `3554:FA09` | Compx / AULA | 实测 |
 | 阿斯盾 AUSDOM G04 | 鼠标 | `248A:FA02` | Telink | 实测 |
+| 泰坦精英 F2 | 鼠标 | `249A:5C2F` | AJAZZ 249A | 未实测 |
 | CHERRY MX 3.0S Wireless | 键盘 | `046A:00EA` / `00E3` | CHERRY | 未实测 |
 | 黑爵 AK820 MAX、AK980 V2 | 键盘 | `05AC:024F` / `0C45:FEFE` | SONiX | 未实测 |
 | Attack Shark X98、黑爵 AK820 Max Plus | 键盘 | `1A2C:8FFF` / `A034` / `A036` | Semico | 未实测 |
@@ -65,6 +66,7 @@ Windows 自带的电池图标只管笔记本，无线键盘和鼠标还剩多少
 | --- | --- | --- | --- |
 | Compx / AULA | `FF02` / `FF04`，20 字节 | `13 4A …`（末字节 `0x55-sum`） | `byte[5]`，`byte[6]` 高四位充电 |
 | Telink | `0001:0000`，33 字节 | `05 24 FA 48` | `byte[4..6]` 小端电压 |
+| AJAZZ 249A | `0001:0000`，33 字节无编号报表 | `00 10` | `byte[13]`，`byte[12]` 充电、`byte[14]` 在线 |
 | ATK 64B | `FF05`，64 字节 | `08 7D 72 02 00 01 07 01` | `72…07` 锚点 +6 |
 | ATK 17B | `FF02`，17 字节 | `08 04 …` | `byte[6]` |
 | ATK 星闪 | `FF05:0001`，64 字节 | `08 sum 72 02 00 01 07 01` | 应答 `byte[7]`，cmd `0x0F` 为充电 |
@@ -244,7 +246,7 @@ BatteryTray.exe --sniff    # 5. 被动监听（期间摇鼠标 / 敲键盘），
 - 只支持 Windows 10 / 11（蓝牙通道需要 1709 及以上）
 - 结构上只有「一键盘一鼠标」两个槽位；同类多设备只取第一个，同一接收器上的
   第二只鼠标不会单独显示
-- 罗技、雷蛇、荣源、SONiX、Semico、MCHOSE、CHERRY、ATK 这批协议按参考项目的
+- 罗技、雷蛇、荣源、SONiX、Semico、MCHOSE、CHERRY、ATK、AJAZZ 249A 这批协议按参考项目的
   真机记录实现，我手头没有同款硬件，**首次读数请用 `--read` 核对**，对不上就开 issue
 - 雷蛇部分型号与厂商 Synapse 抢同一条 feature 通道，Synapse 开着时偶尔读不到
 - 设备休眠时读不到，卡片沿用上次读数；探针失败后有 60 秒冷却再试
@@ -255,7 +257,7 @@ BatteryTray.exe --sniff    # 5. 被动监听（期间摇鼠标 / 敲键盘），
 - [x] 键鼠型号适配（现在是五级：规则 → HID++ → 型号表 → 学习缓存 → 协议探针）
 - [x] 蓝牙设备电量获取方案（DEVPKEY_Bluetooth_Battery）
 - [x] 声明式协议表（protocols.json），加型号不用重新编译
-- [x] 罗技 HID++ / 雷蛇 / 荣源双槽 / SONiX / Semico / CHERRY / MCHOSE / ATK 协议族
+- [x] 罗技 HID++ / 雷蛇 / 荣源双槽 / SONiX / Semico / CHERRY / MCHOSE / ATK / AJAZZ 249A 协议族
 - [ ] 卡片跟随系统深浅色主题
 - [ ] 支持 3 台以上设备
 - [ ] 标准 HID 电量字段兜底（usage `0x06:0x20` / `0x85:0x65`）
@@ -269,12 +271,13 @@ BatteryTray.exe --sniff    # 5. 被动监听（期间摇鼠标 / 敲键盘），
 - **HID++ 1.0 / 2.0**：Logitech HID++ 规范草案、[Solaar](https://github.com/pwr-Solaar/Solaar)、
   [HeadsetControl](https://github.com/Sapd/HeadsetControl)
 - **Razer**：[OpenRazer](https://github.com/openrazer/openrazer) 的 `razerkbd` / `razermouse` 驱动注释
-- **SONiX / Semico / CHERRY / MCHOSE / ATK / 荣源 等**：
+- **SONiX / Semico / CHERRY / MCHOSE / ATK / 荣源 / AJAZZ 249A 等**：
   [Wireless-Device-Battery-Monitor-CN](https://github.com/fuyue521/Wireless-Device-Battery-Monitor-CN)
   各驱动文件头的协议说明（其上游为 krisgfx9/Wireless-Device-Battery-Monitor，GPLv3）
 - 另参考：[HaloBattery](https://github.com/HeyOkay/HaloBattery)、
   [Device-Battery-Info](https://github.com/PyFlat/Device-Battery-Info)、
-  [mchose-linux](https://github.com/alexfrih/mchose-linux)
+  [mchose-linux](https://github.com/alexfrih/mchose-linux)、
+  [aj179-linux](https://github.com/Rockeyxx/aj179-linux)
 
 驱动分层、声明式设备表、「未实测」标注这套思路也来自上面这些项目。
 本项目的实现是独立写的 Rust 代码（手写 Win32 FFI、零第三方 crate），没有引入它们的源码；

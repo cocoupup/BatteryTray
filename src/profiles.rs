@@ -40,6 +40,9 @@ pub enum Proto {
     Compx,
     /// Telink 系：vendor 集合 0001:0000，33 字节输出报表，05 24 FA 48
     Telink,
+    /// Ajazz / 249A 系：顶层集合 0001:0000，33 字节无编号报表，00 10 查询，
+    /// 应答以 10 00 开头，电量在第 13 字节
+    Ajazz,
     /// ATK 系 64 字节通道：vendor 集合 0xFF05，report 0x08，
     /// 帧 08 7D 72 02 00 01 07 01，应答锚点 72 … 07，电量在锚点 +6
     Atk2,
@@ -77,6 +80,7 @@ impl Proto {
         match self {
             Proto::Compx => "compx",
             Proto::Telink => "telink",
+            Proto::Ajazz => "ajazz",
             Proto::Atk2 => "atk2",
             Proto::Atk1 => "atk1",
             Proto::Sonix => "sonix",
@@ -96,6 +100,7 @@ impl Proto {
         match s.trim().to_lowercase().as_str() {
             "compx" | "aula" => Some(Proto::Compx),
             "telink" => Some(Proto::Telink),
+            "ajazz" => Some(Proto::Ajazz),
             "atk2" | "atk" => Some(Proto::Atk2),
             "atk1" => Some(Proto::Atk1),
             "sonix" => Some(Proto::Sonix),
@@ -116,6 +121,7 @@ impl Proto {
         match self {
             Proto::Compx => "Compx/AULA",
             Proto::Telink => "Telink",
+            Proto::Ajazz => "AJAZZ 249A",
             Proto::Atk2 => "ATK 64B",
             Proto::Atk1 => "ATK 17B",
             Proto::Sonix => "SONiX",
@@ -176,6 +182,16 @@ pub const PROFILES: &[Profile] = &[
         hints: &["g04", "ausdom"],
         note: "实测通过",
         verified: true,
+    },
+    Profile {
+        name: "F2",
+        full: "泰坦精英 F2 鼠标（249A 接收器）",
+        slot: Slot::Mouse,
+        proto: Proto::Ajazz,
+        ids: &[(0x249A, 0x5C2F)],
+        hints: &["titan", "f2", "泰坦"],
+        note: "接口来自用户诊断，协议待实机回读验证",
+        verified: false,
     },
     Profile {
         name: "MX 3.0S",
@@ -361,6 +377,13 @@ pub fn iface_ok(proto: Proto, d: &HidPath) -> bool {
             (d.usage_page == 0xFF02 || d.usage_page == 0xFF04) && d.in_len >= 20 && d.out_len >= 20
         }
         Proto::Telink => d.usage_page == 0x0001 && d.usage == 0 && d.in_len >= 8,
+        Proto::Ajazz => {
+            (d.vid == 0x249A || d.vid == 0x248A)
+                && d.usage_page == 0x0001
+                && d.usage == 0
+                && d.in_len >= 32
+                && d.out_len >= 32
+        }
         // ATK 64 字节私有通道：集合 FF05，输入报表 64 字节
         Proto::Atk2 => d.usage_page == 0xFF05 && d.in_len >= 64,
         // ATK 17 字节通道：集合 FF02 且报表正好 17 字节（与 Compx 的 20 字节区分开）
@@ -419,7 +442,7 @@ fn generic_product(name: &str) -> bool {
     ] {
         rest = rest.replace(w, "");
     }
-    rest.trim().is_empty()
+    !rest.chars().any(|c| c.is_alphanumeric())
 }
 
 /// 接收器 VID:PID 常被同厂多款型号共用（320F:5088 就有 ATK V75X、VGN N75 PRO）。
@@ -523,10 +546,42 @@ pub fn read_telink(path: &[u16]) -> Option<(u8, bool)> {
     Some((percent_from_mv(mv), r[6] != 0))
 }
 
+/// 249A / 248A 鼠标：33 字节无编号报表。
+/// Windows 的读回可能带一个 0 前缀，也可能直接从命令字节开始，两种布局都接受。
+fn parse_ajazz(b: &[u8]) -> Option<(u8, bool)> {
+    let p = if b.starts_with(&[0x10, 0x00]) {
+        b
+    } else if b.starts_with(&[0x00, 0x10, 0x00]) {
+        &b[1..]
+    } else {
+        return None;
+    };
+    if p.len() < 32 || p[13] > 100 || p[14] == 0 {
+        return None;
+    }
+    if checksum_sum(p, 4, 31) != p[31] {
+        return None;
+    }
+    Some((p[13], p[12] != 0))
+}
+
+pub fn read_ajazz(path: &[u16]) -> Option<(u8, bool)> {
+    retry_once(&|| {
+        let mut f = [0u8; 33];
+        f[0] = 0x00;
+        f[1] = 0x10;
+        let r = hid::exchange1(path, &f, &|b: &[u8]| parse_ajazz(b).is_some(), 1500)?;
+        let result = parse_ajazz(&r)?;
+        *last_raw().lock().unwrap() = r;
+        Some(result)
+    })
+}
+
 pub fn read(proto: Proto, path: &[u16], alt: Option<&[u16]>, slot: Slot, sub: u8) -> Option<(u8, bool)> {
     match proto {
         Proto::Compx => read_compx(path),
         Proto::Telink => read_telink(path),
+        Proto::Ajazz => read_ajazz(path),
         Proto::Atk2 => read_atk2(path),
         Proto::Atk1 => read_atk1(path),
         Proto::Sonix => read_sonix(path),
@@ -1068,6 +1123,12 @@ fn probe(d: &HidPath) -> Vec<(Slot, Proto, u8)> {
         return out;
     }
 
+    // 249A / 248A 鼠标：33 字节顶层集合，先于通用 Compx / Telink 探测。
+    if iface_ok(Proto::Ajazz, d) && read_ajazz(&d.path).is_some() {
+        out.push((Slot::Mouse, Proto::Ajazz, 0));
+        return out;
+    }
+
     // Compx/AULA：vendor 定义页，20 字节以上输入报表
     if d.usage_page >= 0xFF00 && d.in_len >= 20 && probe_compx(&d.path).is_some() {
         out.push((Slot::Keyboard, Proto::Compx, 0));
@@ -1535,6 +1596,9 @@ pub fn probe_report(devices: &[HidPath]) -> String {
         t[3] = 0x48;
         s.push_str(&fmt_exchange("telink", hid::exchange(&d.path, &t, &|_: &[u8]| true, 900)));
 
+        if iface_ok(Proto::Ajazz, d) {
+            show("ajazz 0x10", read_ajazz(&d.path), &mut s);
+        }
         if d.usage_page == 0xFF02 && d.usage == 0x0002 && d.in_len == 65 {
             show("semico AA55", read_semico(&d.path), &mut s);
         }
@@ -1587,6 +1651,7 @@ pub fn probe_report(devices: &[HidPath]) -> String {
         "\n说明：\n\
          · compx 0x4A 的电量在回复 byte[5]、充电位在 byte[6] 高四位\n\
          · telink 的电量在 byte[4..6]（小端电压，按曲线换算）\n\
+         · ajazz 0x10 的电量在回复 byte[13]、byte[12] 为充电、byte[14] 为鼠标在线\n\
          · atk 系在 72..07 锚点之后第 6 字节\n\
          · sonix 在 byte[4]、semico 在 byte[6]、cherry 在 byte[8]、mchose 在取反后的 p[9]\n\
          把本文件贴进 issue，或者照着写一条 protocols.json 规则即可长期支持。\n",
@@ -1710,6 +1775,60 @@ mod tests {
     fn atk_anchor_rejects_noise() {
         assert!(atk_anchor(&[0, 1, 2, 3]).is_none());
         assert!(atk_anchor(&[]).is_none());
+    }
+
+    fn ajazz_reply() -> [u8; 32] {
+        let mut p = [0u8; 32];
+        p[0] = 0x10;
+        p[1] = 0x00;
+        p[4..8].copy_from_slice(b"M620");
+        p[12] = 1;
+        p[13] = 76;
+        p[14] = 1;
+        p[31] = checksum_sum(&p, 4, 31);
+        p
+    }
+
+    #[test]
+    fn ajazz_reply_accepts_both_report_layouts() {
+        let p = ajazz_reply();
+        assert_eq!(parse_ajazz(&p), Some((76, true)));
+
+        let mut with_prefix = [0u8; 33];
+        with_prefix[1..].copy_from_slice(&p);
+        assert_eq!(parse_ajazz(&with_prefix), Some((76, true)));
+    }
+
+    #[test]
+    fn ajazz_reply_rejects_bad_checksum_and_disconnected_mouse() {
+        let mut bad_sum = ajazz_reply();
+        bad_sum[31] ^= 1;
+        assert!(parse_ajazz(&bad_sum).is_none());
+
+        let mut disconnected = ajazz_reply();
+        disconnected[14] = 0;
+        disconnected[31] = checksum_sum(&disconnected, 4, 31);
+        assert!(parse_ajazz(&disconnected).is_none());
+    }
+
+    #[test]
+    fn titan_f2_matches_ajazz_receiver_interface() {
+        let d = HidPath {
+            path: vec![0],
+            vid: 0x249A,
+            pid: 0x5C2F,
+            usage_page: 0x0001,
+            usage: 0x0000,
+            in_len: 33,
+            out_len: 33,
+            feat_len: 0,
+            product: "Wireless-Receiver".to_string(),
+        };
+        let profile = profile_of(&d).unwrap();
+        assert_eq!(profile.name, "F2");
+        assert_eq!(profile.proto, Proto::Ajazz);
+        assert!(iface_ok(profile.proto, &d));
+        assert!(id_claim_ok(profile, &d.product_lower()));
     }
 
     #[test]
