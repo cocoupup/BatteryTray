@@ -48,7 +48,7 @@ Windows 自带的电池图标只管笔记本，无线键盘和鼠标还剩多少
 | --- | --- | --- | --- | --- |
 | 前行者 X99 V2 | 键盘 | `3554:FA09` | Compx / AULA | 实测 |
 | 阿斯盾 AUSDOM G04 | 鼠标 | `248A:FA02` | Telink | 实测 |
-| 泰坦精英 F2 | 鼠标 | `249A:5C2F` | AJAZZ 249A | 未实测 |
+| 泰坦精英 F2 | 鼠标 | `249A:5C2F` | AJAZZ 249A | 实测 |
 | CHERRY MX 3.0S Wireless | 键盘 | `046A:00EA` / `00E3` | CHERRY | 未实测 |
 | 黑爵 AK820 MAX、AK980 V2 | 键盘 | `05AC:024F` / `0C45:FEFE` | SONiX | 未实测 |
 | Attack Shark X98、黑爵 AK820 Max Plus | 键盘 | `1A2C:8FFF` / `A034` / `A036` | Semico | 未实测 |

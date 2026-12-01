@@ -190,8 +190,8 @@ pub const PROFILES: &[Profile] = &[
         proto: Proto::Ajazz,
         ids: &[(0x249A, 0x5C2F)],
         hints: &["titan", "f2", "泰坦"],
-        note: "接口来自用户诊断，协议待实机回读验证",
-        verified: false,
+        note: "按提交结果确认",
+        verified: true,
     },
     Profile {
         name: "MX 3.0S",
