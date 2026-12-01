@@ -50,6 +50,15 @@ cargo build --release
 3. 在 PR 描述里写清楚：改了什么、怎么验证、影响哪些型号。
 4. 新增型号把 `verified` 保持 `false`，除非你自己在真机上读到了正确电量。
 
+## 发布版本
+
+1. 更新 `Cargo.toml`、`Cargo.lock` 和 `CHANGELOG.md` 中的版本号。
+2. 新建 `release-notes/vX.Y.Z.md`，写清楚本次版本的新增、修复、兼容性或已知限制。
+3. 推送版本提交后创建同版本 tag，例如 `v1.3.4`。
+
+发布说明不能依赖 GitHub 自动生成的 `Full Changelog`。缺少对应文件或文件为空时，
+CI 会阻止 Release 发布。
+
 ## 许可
 
 本项目是 MIT。提交的代码和协议描述默认按 MIT 发布；请只提交你有权公开的抓包与逆向结论，
