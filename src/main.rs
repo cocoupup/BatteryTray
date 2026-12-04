@@ -27,6 +27,7 @@ struct DevState {
     charging: bool,
     present: bool,
     updated: u64,
+    source: Option<(u16, u16)>,
     low_notified: bool,
 }
 
@@ -38,6 +39,7 @@ impl DevState {
             charging: false,
             present: false,
             updated: 0,
+            source: None,
             low_notified: false,
         }
     }
@@ -73,6 +75,20 @@ struct LowBatteryAlert {
 
 fn device_mut(s: &mut Snapshot, slot: usize) -> &mut DevState {
     if slot == 0 { &mut s.kb } else { &mut s.ms }
+}
+
+fn clear_missing_charge_source(d: &mut DevState, present: &[(u16, u16)]) -> bool {
+    if !d.charging {
+        return false;
+    }
+    let Some(source) = d.source else {
+        return false;
+    };
+    if present.contains(&source) {
+        return false;
+    }
+    d.charging = false;
+    true
 }
 
 /// 消费本轮的新低电量事件。状态带滞回：必须充过电、离线或回到 25% 以上才会复位，
@@ -218,9 +234,11 @@ fn refresh_once() {
     if let Ok(mut s) = snap().lock() {
         if let Some(b) = &kb_b {
             s.kb.label = b.name.to_string();
+            s.kb.source = Some((b.vid, b.pid));
         }
         if let Some(b) = &ms_b {
             s.ms.label = b.name.to_string();
+            s.ms.source = Some((b.vid, b.pid));
         }
         s.kb.present = kb_present;
         if let Some((lvl, chg)) = kb_res {
@@ -229,6 +247,8 @@ fn refresh_once() {
             s.kb.updated = now;
         } else if !kb_present {
             s.kb.level = None;
+            s.kb.charging = false;
+            s.kb.source = None;
         }
         s.ms.present = ms_present;
         if let Some((lvl, chg)) = ms_res {
@@ -237,6 +257,8 @@ fn refresh_once() {
             s.ms.updated = now;
         } else if !ms_present {
             s.ms.level = None;
+            s.ms.charging = false;
+            s.ms.source = None;
         }
     }
 }
@@ -446,21 +468,27 @@ fn debug_dump() {
     }
     trace(&format!("face={:?}", String::from_utf16_lossy(face_wide())));
     trace("card building");
-    let geo = measure_card_with(vec!["X99 V2  100%".to_string(), "G04  80%".to_string()]);
+    let lines = {
+        let s = snap().lock().unwrap();
+        vec![line_text(&s.kb), line_text(&s.ms)]
+    };
+    let geo = measure_card_with(lines);
     let bd = synthetic_backdrop(geo.w, geo.h);
     let m = 0;
     let card = build_card_at(&geo, &bd, m);
     write_bmp("card_debug.bmp", (250, 250, 252), &card, 3);
     write_bmp("card_1x.bmp", (250, 250, 252), &card, 1);
     trace("card written");
-    let (kb, ms) = {
+    let (kb, ms, kb_charging, ms_charging) = {
         let s = snap().lock().unwrap();
         (
             s.kb.level.or(Some(100)),
             s.ms.level.or(Some(80)),
+            s.kb.charging,
+            s.ms.charging,
         )
     };
-    let icon_surf = icon_surface([(kb, false), (ms, false)]);
+    let icon_surf = icon_surface([(kb, false, kb_charging), (ms, false, ms_charging)]);
     write_bmp("icon_debug.bmp", (236, 240, 246), &icon_surf, 12);
     trace("icon written");
     let _ = std::fs::write("probe_debug.txt", txt);
@@ -490,12 +518,26 @@ fn taskbar_is_light() -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn battery_glyph(c: &mut Surface, x: f32, y: f32, w: f32, h: f32, level: Option<u8>, stale: bool, base: (u8, u8, u8), fill: (u8, u8, u8)) {
+fn battery_glyph(
+    c: &mut Surface,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    level: Option<u8>,
+    stale: bool,
+    charging: bool,
+    base: (u8, u8, u8),
+    fill: (u8, u8, u8),
+) {
     let r = h * 0.28;
     c.fill_round_rect(x, y, w, h, r, base, 1.0, f32::MAX);
     if let Some(lv) = level {
         // 数据过期时把填充调灰，避免「一半电量」的旧值看起来仍然可靠
-        let fill = if stale {
+        let charge_fill = (255, 154, 42);
+        let fill = if charging && !stale {
+            charge_fill
+        } else if stale {
             (
                 ((fill.0 as u16 * 55 + base.0 as u16 * 45) / 100) as u8,
                 ((fill.1 as u16 * 55 + base.1 as u16 * 45) / 100) as u8,
@@ -509,9 +551,49 @@ fn battery_glyph(c: &mut Surface, x: f32, y: f32, w: f32, h: f32, level: Option<
         let px = inner_x + inner_w * (lv as f32 / 100.0);
         c.fill_round_rect(x + h * 0.055, y + h * 0.055, w - h * 0.11, h - h * 0.11, r * 0.75, fill, 1.0, px);
     }
+    if charging {
+        lightning_glyph(c, x, y, w, h, (57, 39, 18));
+    }
 }
 
-fn icon_surface(states: [(Option<u8>, bool); 2]) -> Surface {
+fn lightning_glyph(c: &mut Surface, x: f32, y: f32, w: f32, h: f32, color: (u8, u8, u8)) {
+    let cx = x + w * 0.50;
+    let cy = y + h * 0.50;
+    let points = [
+        (cx + w * 0.01, cy - h * 0.43),
+        (cx + w * 0.20, cy - h * 0.43),
+        (cx + w * 0.06, cy - h * 0.04),
+        (cx + w * 0.21, cy - h * 0.04),
+        (cx - w * 0.17, cy + h * 0.43),
+        (cx - w * 0.05, cy + h * 0.03),
+        (cx - w * 0.21, cy + h * 0.03),
+    ];
+    let min_x = points.iter().map(|p| p.0).fold(f32::MAX, f32::min).floor().max(0.0) as i32;
+    let max_x = points.iter().map(|p| p.0).fold(f32::MIN, f32::max).ceil().min(c.w as f32) as i32;
+    let min_y = points.iter().map(|p| p.1).fold(f32::MAX, f32::min).floor().max(0.0) as i32;
+    let max_y = points.iter().map(|p| p.1).fold(f32::MIN, f32::max).ceil().min(c.h as f32) as i32;
+    for py in min_y..max_y {
+        for px in min_x..max_x {
+            let fx = px as f32 + 0.5;
+            let fy = py as f32 + 0.5;
+            let mut inside = false;
+            let mut j = points.len() - 1;
+            for i in 0..points.len() {
+                let (xi, yi) = points[i];
+                let (xj, yj) = points[j];
+                if (yi > fy) != (yj > fy) && fx < (xj - xi) * (fy - yi) / (yj - yi) + xi {
+                    inside = !inside;
+                }
+                j = i;
+            }
+            if inside {
+                c.blend(px, py, color, 1.0);
+            }
+        }
+    }
+}
+
+fn icon_surface(states: [(Option<u8>, bool, bool); 2]) -> Surface {
     unsafe {
         let size = GetSystemMetrics(SM_CXSMICON).max(16) as f32;
         let light = taskbar_is_light();
@@ -533,9 +615,9 @@ fn icon_surface(states: [(Option<u8>, bool); 2]) -> Surface {
         let y0 = ((n - total_h) / 2.0).round() * ss;
         let (bw, bh, nw, nh, gp) = (body_w * ss, body_h * ss, nub_w * ss, nub_h * ss, gap * ss);
 
-        for (i, (level, stale)) in states.iter().enumerate() {
+        for (i, (level, stale, charging)) in states.iter().enumerate() {
             let y = y0 + i as f32 * (bh + gp);
-            battery_glyph(&mut c, x0, y, bw, bh, *level, *stale, base, fill);
+            battery_glyph(&mut c, x0, y, bw, bh, *level, *stale, *charging, base, fill);
             c.fill_round_rect(x0 + bw - ss * 0.5, y + (bh - nh) / 2.0, nw + ss * 0.5, nh, nh * 0.35, base, 1.0, f32::MAX);
         }
 
@@ -563,7 +645,7 @@ fn icon_surface(states: [(Option<u8>, bool); 2]) -> Surface {
     }
 }
 
-fn build_icon(states: [(Option<u8>, bool); 2]) -> HICON {
+fn build_icon(states: [(Option<u8>, bool, bool); 2]) -> HICON {
     let c = icon_surface(states);
     c.to_icon()
 }
@@ -578,7 +660,7 @@ fn add_tray() {
         nid.uID = 1;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         nid.uCallbackMessage = WM_TRAY;
-        nid.hIcon = if ICON.is_null() { build_icon([(None, false), (None, false)]) } else { ICON };
+        nid.hIcon = if ICON.is_null() { build_icon([(None, false, false), (None, false, false)]) } else { ICON };
         Shell_NotifyIconW(NIM_ADD, &mut nid);
         nid.uVersion = NOTIFYICON_VERSION_4;
         Shell_NotifyIconW(NIM_SETVERSION, &mut nid);
@@ -615,7 +697,7 @@ fn update_tray() {
         let now = now_ms();
         let state = |d: &DevState| {
             let stale = is_stale(d, now);
-            (if d.present { d.level } else { None }, stale)
+            (if d.present { d.level } else { None }, stale, d.present && d.charging)
         };
         let icon = build_icon([state(&s.kb), state(&s.ms)]);
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
@@ -655,7 +737,12 @@ fn line_text(d: &DevState) -> String {
         Some(l) => format!("{}%", l),
         None => "—".to_string(),
     };
-    format!("{}  {}", short_label(&d.label), pct)
+    let charge = if d.charging {
+        if stale { "  充电中?" } else { "  充电中" }
+    } else {
+        ""
+    };
+    format!("{}  {}{}", short_label(&d.label), pct, charge)
 }
 
 // ---------------- 字体 ----------------
@@ -1207,6 +1294,31 @@ fn request_refresh() {
     }
 }
 
+fn clear_removed_charge_sources() {
+    let present: Vec<(u16, u16)> = hid::enumerate().into_iter().map(|d| (d.vid, d.pid)).collect();
+    let changed = {
+        let mut s = snap().lock().unwrap();
+        let kb = clear_missing_charge_source(&mut s.kb, &present);
+        let ms = clear_missing_charge_source(&mut s.ms, &present);
+        kb || ms
+    };
+    if changed {
+        update_tray();
+        if unsafe { CARD_VISIBLE } {
+            let a = unsafe { CARD_ANCHOR };
+            show_card(a.0, a.1);
+        }
+    }
+}
+
+fn poll_wait_secs(fresh: bool, discharging: bool, charging: bool) -> u64 {
+    if !fresh || discharging || charging {
+        5
+    } else {
+        30
+    }
+}
+
 // ---------------- 窗口过程 ----------------
 
 unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1280,6 +1392,11 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
             update_tray();
+            0
+        }
+        WM_DEVICECHANGE => {
+            clear_removed_charge_sources();
+            request_refresh();
             0
         }
         WM_DESTROY => {
@@ -1524,19 +1641,18 @@ fn main() {
                 let ok = |d: &DevState| d.level.is_some() && now.saturating_sub(d.updated) < 120_000;
                 ok(&s.kb) && ok(&s.ms)
             };
-            // 放电时 10 s 一轮，电量掉得快时更早看到变化；充电/空闲 30 s 够用
+            // 放电/充电时 5 s 一轮，及时发现插拔；完全空闲时 30 s 足够
             let discharging = {
                 let s = snap().lock().unwrap();
                 let d = |x: &DevState| x.present && x.level.is_some() && !x.charging;
                 d(&s.kb) || d(&s.ms)
             };
-            let wait = if !fresh {
-                5
-            } else if discharging {
-                10
-            } else {
-                30
+            let charging = {
+                let s = snap().lock().unwrap();
+                let d = |x: &DevState| x.present && x.charging;
+                d(&s.kb) || d(&s.ms)
             };
+            let wait = poll_wait_secs(fresh, discharging, charging);
             let _ = rx.recv_timeout(std::time::Duration::from_secs(wait));
         });
 
@@ -1624,5 +1740,38 @@ mod tests {
             low_battery_message(&alerts),
             "键盘电量仅剩 15%，鼠标（G04）电量仅剩 18%，建议尽快充电。"
         );
+    }
+
+    #[test]
+    fn charging_text_shows_status_and_marks_stale_data() {
+        let mut d = DevState::new("G04");
+        d.level = Some(60);
+        d.charging = true;
+        d.present = true;
+        d.updated = now_ms();
+        assert_eq!(line_text(&d), "G04  60%  充电中");
+
+        d.updated = 0;
+        assert_eq!(line_text(&d), "G04  60%?  充电中?");
+    }
+
+    #[test]
+    fn charging_and_discharging_use_fast_polling() {
+        assert_eq!(poll_wait_secs(true, false, true), 5);
+        assert_eq!(poll_wait_secs(true, true, false), 5);
+        assert_eq!(poll_wait_secs(false, false, false), 5);
+        assert_eq!(poll_wait_secs(true, false, false), 30);
+    }
+
+    #[test]
+    fn removed_charge_source_clears_charging_immediately() {
+        let mut d = DevState::new("G04");
+        d.charging = true;
+        d.source = Some((0x248A, 0xFB01));
+
+        assert!(!clear_missing_charge_source(&mut d, &[(0x248A, 0xFB01)]));
+        assert!(d.charging);
+        assert!(clear_missing_charge_source(&mut d, &[(0x248A, 0xFA02)]));
+        assert!(!d.charging);
     }
 }

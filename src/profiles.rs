@@ -178,7 +178,8 @@ pub const PROFILES: &[Profile] = &[
         full: "阿斯盾 AUSDOM G04 鼠标",
         slot: Slot::Mouse,
         proto: Proto::Telink,
-        ids: &[(0x248A, 0xFA02)],
+        // FA02 是 2.4G 接收器，FB01 是插线后的鼠标直连接口。
+        ids: &[(0x248A, 0xFA02), (0x248A, 0xFB01)],
         hints: &["g04", "ausdom"],
         note: "实测通过",
         verified: true,
@@ -1262,6 +1263,16 @@ fn razer_slot(pid: u16) -> Slot {
     }
 }
 
+/// G04 插线后会同时出现 FA02 接收器和 FB01 直连鼠标。接收器此时可能返回空电量，
+/// 因此直连通道在线时必须让 FA02 让位，才能读到实时电量和充电位。
+fn wired_g04_supersedes_receiver(devices: &[HidPath], d: &HidPath) -> bool {
+    d.vid == 0x248A
+        && d.pid == 0xFA02
+        && devices.iter().any(|x| {
+            x.vid == 0x248A && x.pid == 0xFB01 && iface_ok(Proto::Telink, x)
+        })
+}
+
 /// 多级识别：声明式规则 → 罗技 HID++（一拖多）→ 已知型号 → 学习缓存 → 协议探针。
 pub fn resolve(devices: &[HidPath]) -> (Option<Binding>, Option<Binding>) {
     let mut kb: Option<Binding> = None;
@@ -1329,6 +1340,9 @@ pub fn resolve(devices: &[HidPath]) -> (Option<Binding>, Option<Binding>) {
     for d in devices {
         if kb.is_some() && ms.is_some() {
             break;
+        }
+        if wired_g04_supersedes_receiver(devices, d) {
+            continue;
         }
         // 雷蛇：型号表外还有一百多个 PID，统一按 feat 长度 + PID 表分槽位
         if d.vid == 0x1532 && d.feat_len == 91 && !razer_not_kb_ms(&d.product) {
@@ -1829,6 +1843,38 @@ mod tests {
         assert_eq!(profile.proto, Proto::Ajazz);
         assert!(iface_ok(profile.proto, &d));
         assert!(id_claim_ok(profile, &d.product_lower()));
+    }
+
+    fn g04_interface(pid: u16, product: &str) -> HidPath {
+        HidPath {
+            path: vec![0],
+            vid: 0x248A,
+            pid,
+            usage_page: 0x0001,
+            usage: 0x0000,
+            in_len: 33,
+            out_len: 33,
+            feat_len: 0,
+            product: product.to_string(),
+        }
+    }
+
+    #[test]
+    fn wired_g04_prefers_direct_interface_over_receiver() {
+        let receiver = g04_interface(0xFA02, "Wireless Receiver");
+        let wired = g04_interface(0xFB01, "Wireless Gaming Mouse");
+        let devices = vec![
+            HidPath { path: vec![1], ..g04_interface(0xFA02, "Wireless Receiver") },
+            HidPath { path: vec![2], ..g04_interface(0xFB01, "Wireless Gaming Mouse") },
+        ];
+
+        let profile = profile_of(&wired).unwrap();
+        assert_eq!(profile.proto, Proto::Telink);
+        assert!(iface_ok(profile.proto, &wired));
+        assert!(wired_g04_supersedes_receiver(&devices, &receiver));
+        assert!(!wired_g04_supersedes_receiver(&devices, &wired));
+        let (_, mouse) = resolve(&devices);
+        assert_eq!(mouse.unwrap().pid, 0xFB01);
     }
 
     #[test]

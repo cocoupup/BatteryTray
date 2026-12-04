@@ -220,6 +220,7 @@ pub const WM_CONTEXTMENU: u32 = 0x007B;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_RBUTTONUP: u32 = 0x0205;
+pub const WM_DEVICECHANGE: u32 = 0x0219;
 pub const WM_DISPLAYCHANGE: u32 = 0x007E;
 pub const WM_SETTINGCHANGE: u32 = 0x001A;
 pub const WM_NULL: u32 = 0x0000;
