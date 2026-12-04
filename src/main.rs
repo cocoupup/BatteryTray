@@ -27,11 +27,19 @@ struct DevState {
     charging: bool,
     present: bool,
     updated: u64,
+    low_notified: bool,
 }
 
 impl DevState {
     fn new(label: &str) -> DevState {
-        DevState { label: label.to_string(), level: None, charging: false, present: false, updated: 0 }
+        DevState {
+            label: label.to_string(),
+            level: None,
+            charging: false,
+            present: false,
+            updated: 0,
+            low_notified: false,
+        }
     }
 }
 
@@ -51,9 +59,92 @@ fn now_ms() -> u64 {
 
 /// 超过这个时间没有成功读数，卡片把百分比标成「?」，不让旧值冒充实时值。
 const STALE_MS: u64 = 5 * 60 * 1000;
+const LOW_BATTERY_PERCENT: u8 = 20;
+const LOW_BATTERY_RESET_PERCENT: u8 = 25;
 
 fn is_stale(d: &DevState, now: u64) -> bool {
     d.level.is_some() && now.saturating_sub(d.updated) > STALE_MS
+}
+
+struct LowBatteryAlert {
+    name: String,
+    level: u8,
+}
+
+fn device_mut(s: &mut Snapshot, slot: usize) -> &mut DevState {
+    if slot == 0 { &mut s.kb } else { &mut s.ms }
+}
+
+/// 消费本轮的新低电量事件。状态带滞回：必须充过电、离线或回到 25% 以上才会复位，
+/// 避免电量在 19% 和 21% 之间波动时反复提醒。
+fn take_low_battery_alerts(s: &mut Snapshot, now: u64) -> Vec<LowBatteryAlert> {
+    let mut alerts = Vec::new();
+    for (slot, kind) in [(0, "键盘"), (1, "鼠标")] {
+        let d = device_mut(s, slot);
+        let Some(level) = d.level else {
+            d.low_notified = false;
+            continue;
+        };
+        if !d.present || d.charging || level >= LOW_BATTERY_RESET_PERCENT || is_stale(d, now) {
+            d.low_notified = false;
+            continue;
+        }
+        if level > LOW_BATTERY_PERCENT || d.low_notified {
+            continue;
+        }
+        let label = d.label.trim();
+        let name = if label.is_empty() || label == kind {
+            kind.to_string()
+        } else {
+            format!("{kind}（{label}）")
+        };
+        d.low_notified = true;
+        alerts.push(LowBatteryAlert { name, level });
+    }
+    alerts
+}
+
+fn copy_wide(dst: &mut [u16], value: &str) {
+    let src = wide(value);
+    let len = src.len().min(dst.len());
+    dst[..len].copy_from_slice(&src[..len]);
+    if len == dst.len() {
+        dst[len - 1] = 0;
+    }
+}
+
+fn low_battery_message(alerts: &[LowBatteryAlert]) -> String {
+    let devices: Vec<String> = alerts
+        .iter()
+        .map(|a| format!("{}电量仅剩 {}%", a.name, a.level))
+        .collect();
+    format!("{}，建议尽快充电。", devices.join("，"))
+}
+
+fn show_low_battery_notification(message: &str) {
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = unsafe { TRAY_HWND };
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_WARNING;
+    copy_wide(&mut nid.szInfoTitle, "BatteryTray · 低电量提醒");
+    copy_wide(&mut nid.szInfo, message);
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &mut nid);
+    }
+}
+
+fn maybe_notify_low_battery() {
+    let alerts = {
+        let mut s = snap().lock().unwrap();
+        take_low_battery_alerts(&mut s, now_ms())
+    };
+    if alerts.is_empty() {
+        return;
+    }
+    let message = low_battery_message(&alerts);
+    show_low_battery_notification(&message);
 }
 
 static SNAP: OnceLock<Mutex<Snapshot>> = OnceLock::new();
@@ -1122,6 +1213,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     if WM_TASKBAR_CREATED != 0 && msg == WM_TASKBAR_CREATED {
         add_tray();
         update_tray();
+        maybe_notify_low_battery();
         return 0;
     }
     match msg {
@@ -1159,6 +1251,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_REFRESHED => {
             update_tray();
+            maybe_notify_low_battery();
             if CARD_VISIBLE {
                 let a = CARD_ANCHOR;
                 show_card(a.0, a.1);
@@ -1415,6 +1508,7 @@ fn main() {
         load_state();
         refresh_once();
         update_tray();
+        maybe_notify_low_battery();
 
         let (tx, rx): (Sender<()>, Receiver<()>) = channel();
         *TX.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(tx);
@@ -1470,5 +1564,65 @@ mod tests {
         assert!(is_stale(&d, 1_000_000 + 300_001));
         d.level = None;
         assert!(!is_stale(&d, 9_999_999_999));
+    }
+
+    #[test]
+    fn low_battery_alert_fires_once_until_reset() {
+        let now = 1_000_000;
+        let mut s = Snapshot { kb: DevState::new("键盘"), ms: DevState::new("G04") };
+        s.ms.level = Some(20);
+        s.ms.present = true;
+        s.ms.updated = now;
+
+        let alerts = take_low_battery_alerts(&mut s, now);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].name, "鼠标（G04）");
+        assert_eq!(alerts[0].level, 20);
+        assert!(take_low_battery_alerts(&mut s, now).is_empty());
+
+        s.ms.level = Some(LOW_BATTERY_RESET_PERCENT - 1);
+        assert!(take_low_battery_alerts(&mut s, now).is_empty());
+        assert!(s.ms.low_notified);
+
+        s.ms.charging = true;
+        assert!(take_low_battery_alerts(&mut s, now).is_empty());
+        s.ms.level = Some(20);
+        s.ms.charging = false;
+        assert_eq!(take_low_battery_alerts(&mut s, now).len(), 1);
+
+        s.ms.level = Some(LOW_BATTERY_RESET_PERCENT + 1);
+        assert!(take_low_battery_alerts(&mut s, now).is_empty());
+        assert!(!s.ms.low_notified);
+        s.ms.level = Some(19);
+        assert_eq!(take_low_battery_alerts(&mut s, now).len(), 1);
+    }
+
+    #[test]
+    fn low_battery_alert_ignores_stale_or_charging_devices() {
+        let now = 1_000_000;
+        let mut s = Snapshot { kb: DevState::new("键盘"), ms: DevState::new("鼠标") };
+        s.kb.level = Some(10);
+        s.kb.present = true;
+        s.kb.charging = true;
+        s.kb.updated = now;
+        s.ms.level = Some(10);
+        s.ms.present = true;
+        s.ms.updated = now - STALE_MS - 1;
+
+        assert!(take_low_battery_alerts(&mut s, now).is_empty());
+        assert!(!s.kb.low_notified);
+        assert!(!s.ms.low_notified);
+    }
+
+    #[test]
+    fn low_battery_message_lists_both_devices() {
+        let alerts = vec![
+            LowBatteryAlert { name: "键盘".to_string(), level: 15 },
+            LowBatteryAlert { name: "鼠标（G04）".to_string(), level: 18 },
+        ];
+        assert_eq!(
+            low_battery_message(&alerts),
+            "键盘电量仅剩 15%，鼠标（G04）电量仅剩 18%，建议尽快充电。"
+        );
     }
 }

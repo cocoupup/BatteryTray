@@ -237,7 +237,9 @@ pub const NOTIFYICON_VERSION_4: u32 = 4;
 pub const NIF_MESSAGE: u32 = 1;
 pub const NIF_ICON: u32 = 2;
 pub const NIF_TIP: u32 = 4;
+pub const NIF_INFO: u32 = 0x10;
 pub const NIF_SHOWTIP: u32 = 0x80;
+pub const NIIF_WARNING: u32 = 0x2;
 
 pub const WS_POPUP: u32 = 0x8000_0000;
 pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
