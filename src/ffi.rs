@@ -179,6 +179,30 @@ pub const DEVPROP_TYPE_STRING: u32 = 0x0000_0012;
 pub const DEVPROP_TYPE_BYTE: u32 = 0x0000_0003;
 pub const DEVPROP_TYPE_UINT16: u32 = 0x0000_0005;
 
+// 本地时间（诊断日志的生成时间和文件名）
+#[repr(C)]
+pub struct SYSTEMTIME {
+    pub wYear: u16,
+    pub wMonth: u16,
+    pub wDayOfWeek: u16,
+    pub wDay: u16,
+    pub wHour: u16,
+    pub wMinute: u16,
+    pub wSecond: u16,
+    pub wMilliseconds: u16,
+}
+
+// RtlGetVersion 用。GetVersionExW 没有清单时会谎报 6.2，诊断日志要真实的系统版本号
+#[repr(C)]
+pub struct RTL_OSVERSIONINFOW {
+    pub dwOSVersionInfoSize: u32,
+    pub dwMajorVersion: u32,
+    pub dwMinorVersion: u32,
+    pub dwBuildNumber: u32,
+    pub dwPlatformId: u32,
+    pub szCSDVersion: [u16; 128],
+}
+
 #[repr(C)]
 pub struct HIDP_CAPS {
     pub Usage: u16,
@@ -240,7 +264,9 @@ pub const NIF_ICON: u32 = 2;
 pub const NIF_TIP: u32 = 4;
 pub const NIF_INFO: u32 = 0x10;
 pub const NIF_SHOWTIP: u32 = 0x80;
+pub const NIIF_INFO: u32 = 0x1;
 pub const NIIF_WARNING: u32 = 0x2;
+pub const NIIF_ERROR: u32 = 0x3;
 
 pub const WS_POPUP: u32 = 0x8000_0000;
 pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
@@ -250,13 +276,16 @@ pub const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
 pub const WS_EX_LAYERED: u32 = 0x0008_0000;
 
 pub const HWND_TOPMOST: HWND = -1isize as HWND;
+pub const SW_SHOWNORMAL: i32 = 1;
 pub const SW_SHOWNOACTIVATE: i32 = 4;
 pub const SW_HIDE: i32 = 0;
 pub const SWP_NOACTIVATE: u32 = 0x0010;
 pub const SWP_SHOWWINDOW: u32 = 0x0040;
 
 pub const MF_STRING: u32 = 0;
+pub const MF_GRAYED: u32 = 1;
 pub const MF_CHECKED: u32 = 8;
+pub const MF_POPUP: u32 = 0x10;
 pub const MF_SEPARATOR: u32 = 0x800;
 pub const TPM_RIGHTBUTTON: u32 = 2;
 pub const TPM_RETURNCMD: u32 = 0x0100;
@@ -296,6 +325,7 @@ extern "system" {
     pub fn CloseHandle(h: HANDLE) -> i32;
     pub fn Sleep(ms: u32);
     pub fn GetTickCount64() -> u64;
+    pub fn GetLocalTime(st: *mut SYSTEMTIME);
     pub fn GetModuleFileNameW(m: HMODULE, buf: *mut u16, n: u32) -> u32;
     pub fn CreateEventW(attr: *mut c_void, manual: i32, init: i32, name: *const u16) -> HANDLE;
     pub fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
@@ -377,6 +407,7 @@ pub struct NOTIFYICONIDENTIFIER {
 extern "system" {
     pub fn Shell_NotifyIconW(msg: u32, data: *mut NOTIFYICONDATAW) -> i32;
     pub fn Shell_NotifyIconGetRect(id: *const NOTIFYICONIDENTIFIER, rect: *mut RECT) -> i32;
+    pub fn ShellExecuteW(h: HWND, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> HINSTANCE;
 }
 
 #[link(name = "gdi32")]
@@ -452,6 +483,11 @@ extern "system" {
 extern "system" {
     pub fn DwmSetWindowAttribute(h: HWND, attr: u32, value: *const c_void, size: u32) -> i32;
     pub fn DwmFlush() -> i32;
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    pub fn RtlGetVersion(info: *mut RTL_OSVERSIONINFOW) -> i32;
 }
 
 #[link(name = "kernel32")]

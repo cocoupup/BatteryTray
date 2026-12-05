@@ -2,6 +2,7 @@
 
 mod bt;
 mod canvas;
+mod diag;
 mod ffi;
 mod hid;
 mod hidpp;
@@ -13,13 +14,22 @@ use ffi::*;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_REFRESHED: u32 = WM_APP + 2;
+/// 诊断日志生成完毕（后台线程 → UI 线程）
+const WM_DIAG_DONE: u32 = WM_APP + 3;
 
 const CARD_FG: (u8, u8, u8) = (20, 20, 20); // #141414
+
+/// 版本号取自 Cargo.toml：右键菜单「当前版本」和诊断日志抬头共用，随发版自动更新
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 反馈收集表，与 FEEDBACK.md、README 里是同一个链接
+const FEEDBACK_URL: &str = "https://docs.qq.com/form/page/DV0tycVFadE14ZXhK";
 
 struct DevState {
     label: String,
@@ -137,18 +147,22 @@ fn low_battery_message(alerts: &[LowBatteryAlert]) -> String {
     format!("{}，建议尽快充电。", devices.join("，"))
 }
 
-fn show_low_battery_notification(message: &str) {
+fn show_notification(title: &str, message: &str, flags: u32) {
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = unsafe { TRAY_HWND };
     nid.uID = 1;
     nid.uFlags = NIF_INFO;
-    nid.dwInfoFlags = NIIF_WARNING;
-    copy_wide(&mut nid.szInfoTitle, "BatteryTray · 低电量提醒");
+    nid.dwInfoFlags = flags;
+    copy_wide(&mut nid.szInfoTitle, title);
     copy_wide(&mut nid.szInfo, message);
     unsafe {
         Shell_NotifyIconW(NIM_MODIFY, &mut nid);
     }
+}
+
+fn show_low_battery_notification(message: &str) {
+    show_notification("BatteryTray · 低电量提醒", message, NIIF_WARNING);
 }
 
 fn maybe_notify_low_battery() {
@@ -164,7 +178,13 @@ fn maybe_notify_low_battery() {
 }
 
 static SNAP: OnceLock<Mutex<Snapshot>> = OnceLock::new();
-static TX: OnceLock<Mutex<Option<Sender<()>>>> = OnceLock::new();
+/// 后台线程的任务。诊断日志排在刷新线程里做：两边若同时向设备发帧，会互相抢应答。
+enum Job {
+    Refresh,
+    Diagnose,
+}
+
+static TX: OnceLock<Mutex<Option<Sender<Job>>>> = OnceLock::new();
 
 static mut TRAY_HWND: HWND = ptr::null_mut();
 static mut CARD_HWND: HWND = ptr::null_mut();
@@ -496,7 +516,7 @@ fn debug_dump() {
 
 // ---------------- 图标 ----------------
 
-fn taskbar_is_light() -> bool {
+pub(crate) fn taskbar_is_light() -> bool {
     unsafe {
         let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
         let mut key: usize = 0;
@@ -1203,7 +1223,7 @@ fn exe_path() -> String {
     }
 }
 
-fn autostart_enabled() -> bool {
+pub(crate) fn autostart_enabled() -> bool {
     unsafe {
         let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
         let mut key: usize = 0;
@@ -1250,21 +1270,83 @@ fn set_autostart(on: bool) {
 const MENU_REFRESH: usize = 1001;
 const MENU_AUTOSTART: usize = 1002;
 const MENU_EXIT: usize = 1003;
+const MENU_DIAG: usize = 1004;
+const MENU_OPEN_DIAG: usize = 1006;
+const MENU_FEEDBACK: usize = 1005;
+
+/// 估算两级菜单的总宽度（像素）。托盘图标贴近屏幕右缘时，TrackPopupMenu 发现
+/// 主菜单右边放不下子菜单，会把子菜单翻到左边显示；把锚点左移、留出子菜单的宽度
+/// 就能让它照常向右展开。菜单用系统菜单字体，这里拿不到精确尺寸，
+/// 用正文字体加常数余量估算即可——只要求「宁宽勿窄」，多算的部分只是让菜单离图标稍远。
+fn two_level_menu_width(main: &[&str], sub: &[&str]) -> i32 {
+    unsafe {
+        let font_px = (12.0 * DPI).round().max(12.0) as i32;
+        let font = CreateFontW(-font_px, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, face_wide().as_ptr());
+        let screen = GetDC(ptr::null_mut());
+        let mem = CreateCompatibleDC(screen);
+        let old = SelectObject(mem, font as HGDIOBJ);
+        let widest = |items: &[&str]| -> i32 {
+            let mut w = 0;
+            for s in items {
+                let ws = wide(s);
+                let mut sz = SIZE { cx: 0, cy: 0 };
+                GetTextExtentPoint32W(mem, ws.as_ptr(), ws.len() as i32 - 1, &mut sz);
+                w = w.max(sz.cx);
+            }
+            w
+        };
+        let chrome = (44.0 * DPI) as i32; // 左侧勾选槽、右侧子菜单箭头和边距
+        let mw = widest(main) + chrome;
+        let sw = widest(sub) + chrome;
+        SelectObject(mem, old);
+        DeleteObject(font as HGDIOBJ);
+        DeleteDC(mem);
+        ReleaseDC(ptr::null_mut(), screen);
+        mw + sw + (8.0 * DPI) as i32
+    }
+}
 
 fn show_menu(hwnd: HWND, x: i32, y: i32) {
     unsafe {
         let menu = CreatePopupMenu();
+        let auto_label = if autostart_enabled() { "开机自启  ✓" } else { "开机自启" };
+        let ver_label = format!("当前版本 v{VERSION}");
         let r = wide("立即刷新");
-        let a = wide(if autostart_enabled() { "开机自启  ✓" } else { "开机自启" });
+        let a = wide(auto_label);
+        let s = wide("设置");
+        // 检测进行中把入口变灰，免得重复排队
+        let diagnosing = DIAG_RUNNING.load(Ordering::SeqCst);
+        let d = wide(if diagnosing { "设备检测中…" } else { "设备检测" });
+        let o = wide("打开诊断文件夹");
+        let f = wide("反馈");
+        let v = wide(&ver_label);
         let e = wide("退出");
+        let settings = CreatePopupMenu();
+        AppendMenuW(settings, if diagnosing { MF_STRING | MF_GRAYED } else { MF_STRING }, MENU_DIAG, d.as_ptr());
+        AppendMenuW(settings, MF_STRING, MENU_OPEN_DIAG, o.as_ptr());
+        AppendMenuW(settings, MF_STRING, MENU_FEEDBACK, f.as_ptr());
+        AppendMenuW(settings, MF_SEPARATOR, 0, ptr::null_mut());
+        // 只展示，不可点
+        AppendMenuW(settings, MF_STRING | MF_GRAYED, 0, v.as_ptr());
         AppendMenuW(menu, MF_STRING, MENU_REFRESH, r.as_ptr());
         AppendMenuW(menu, MF_STRING, MENU_AUTOSTART, a.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        AppendMenuW(menu, MF_POPUP, settings as usize, s.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         AppendMenuW(menu, MF_STRING, MENU_EXIT, e.as_ptr());
+        // 贴着屏幕右缘时子菜单会被翻到左边；把锚点左移，给它留出向右展开的空间
+        let mut wa = [0i32; 4];
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, wa.as_mut_ptr() as *mut c_void, 0);
+        let total = two_level_menu_width(
+            &["立即刷新", auto_label, "设置", "退出"],
+            &["设备检测", "打开诊断文件夹", "反馈", &ver_label],
+        );
+        let x = x.min(wa[2] - (8.0 * DPI) as i32 - total);
         SetForegroundWindow(hwnd);
         MENU_OPEN = true;
         let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, x, y, 0, hwnd, ptr::null_mut());
         MENU_OPEN = false;
+        // DestroyMenu 连子菜单一起销毁，settings 不必再单独销毁
         DestroyMenu(menu);
         // 菜单关闭后光标仍停在图标上，先抑制一次，等它离开再允许弹卡片
         SUPPRESS = true;
@@ -1276,6 +1358,9 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
             MENU_AUTOSTART => {
                 set_autostart(!autostart_enabled());
             }
+            MENU_DIAG => start_diagnose(),
+            MENU_OPEN_DIAG => open_diag_folder(),
+            MENU_FEEDBACK => open_feedback(hwnd),
             MENU_EXIT => {
                 DestroyWindow(hwnd);
             }
@@ -1284,13 +1369,97 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
+fn send_job(job: Job) -> bool {
+    let Some(tx) = TX.get() else { return false };
+    let Ok(g) = tx.lock() else { return false };
+    let Some(s) = g.as_ref() else { return false };
+    s.send(job).is_ok()
+}
+
 fn request_refresh() {
-    if let Some(tx) = TX.get() {
-        if let Ok(g) = tx.lock() {
-            if let Some(s) = g.as_ref() {
-                let _ = s.send(());
-            }
+    send_job(Job::Refresh);
+}
+
+static DIAG_RUNNING: AtomicBool = AtomicBool::new(false);
+static DIAG_RESULT: Mutex<Option<Result<std::path::PathBuf, String>>> = Mutex::new(None);
+
+/// 「设备检测」：日志在刷新线程里生成，这里只排队并先提示用户。
+fn start_diagnose() {
+    if DIAG_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if !send_job(Job::Diagnose) {
+        DIAG_RUNNING.store(false, Ordering::SeqCst);
+        return;
+    }
+    show_notification("BatteryTray · 设备检测", "正在检测设备并生成诊断日志，大约需要十几秒，请稍候…", NIIF_INFO);
+}
+
+/// 刷新线程：生成日志，结果交给 UI 线程去通知和定位文件。
+fn run_diagnose(hwnd: HWND) {
+    let result = diag::generate();
+    DIAG_RUNNING.store(false, Ordering::SeqCst);
+    if let Ok(mut r) = DIAG_RESULT.lock() {
+        *r = Some(result);
+    }
+    unsafe { PostMessageW(hwnd, WM_DIAG_DONE, 0, 0) };
+}
+
+/// UI 线程：日志写好后通知用户，并在资源管理器里定位到文件。
+fn finish_diagnose() {
+    let result = DIAG_RESULT.lock().unwrap().take();
+    match result {
+        Some(Ok(path)) => {
+            reveal_in_explorer(&path);
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            show_notification(
+                "BatteryTray · 设备检测",
+                &format!("诊断日志 {name} 已生成，并打开了所在文件夹；请到「设置 → 反馈」上传。"),
+                NIIF_INFO,
+            );
         }
+        Some(Err(e)) => show_notification("BatteryTray · 设备检测", &format!("诊断日志生成失败：{e}"), NIIF_ERROR),
+        None => {}
+    }
+}
+
+/// 资源管理器的「打开所在位置」
+fn reveal_in_explorer(path: &std::path::Path) {
+    let verb = wide("open");
+    let exe = wide("explorer.exe");
+    let args = wide(&format!("/select,\"{}\"", path.display()));
+    unsafe {
+        ShellExecuteW(ptr::null_mut(), verb.as_ptr(), exe.as_ptr(), args.as_ptr(), ptr::null(), SW_SHOWNORMAL);
+    }
+}
+
+/// 「打开诊断文件」：用默认文本编辑器打开最近一次的诊断日志；还没有时提示先检测。
+/// 「打开诊断文件夹」：在资源管理器里打开日志所在目录，不是用编辑器打开日志本身。
+fn open_diag_folder() {
+    let dir = diag::app_dir();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        show_notification("BatteryTray · 诊断文件", &format!("打不开诊断文件夹：{e}"), NIIF_ERROR);
+        return;
+    }
+    let verb = wide("open");
+    let path = wide(&dir.display().to_string());
+    let rc = unsafe { ShellExecuteW(ptr::null_mut(), verb.as_ptr(), path.as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL) };
+    if (rc as isize) <= 32 {
+        show_notification("BatteryTray · 诊断文件", "没能打开资源管理器，请手动访问：%LOCALAPPDATA%\\BatteryTray", NIIF_ERROR);
+    } else if diag::latest_diag_in(&dir).is_none() {
+        // 文件夹打开了但没有日志：提示一下，免得用户以为丢了
+        show_notification("BatteryTray · 诊断文件", "这个文件夹里还没有诊断日志，可先点「设备检测」生成。", NIIF_INFO);
+    }
+}
+
+/// 「反馈」：用默认浏览器打开收集表。
+fn open_feedback(hwnd: HWND) {
+    let verb = wide("open");
+    let url = wide(FEEDBACK_URL);
+    let rc = unsafe { ShellExecuteW(hwnd, verb.as_ptr(), url.as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL) };
+    // 返回值 <= 32 表示没打开（例如没关联默认浏览器），把链接亮出来让用户自己访问
+    if (rc as isize) <= 32 {
+        show_notification("BatteryTray · 反馈", &format!("没能打开浏览器，请手动访问：{FEEDBACK_URL}"), NIIF_ERROR);
     }
 }
 
@@ -1370,6 +1539,10 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             0
         }
+        WM_DIAG_DONE => {
+            finish_diagnose();
+            0
+        }
         WM_TIMER => {
             if MENU_OPEN {
                 return 0;
@@ -1419,6 +1592,11 @@ unsafe extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--diag") {
+        // 与右键菜单「设置 → 设备检测」相同的日志，写到当前目录
+        let _ = std::fs::write("diag.txt", diag::log_text());
+        return;
+    }
     if args.iter().any(|a| a == "--scan") {
         let report = profiles::scan_report(&hid::enumerate());
         let _ = std::fs::write("scan.txt", &report);
@@ -1627,7 +1805,7 @@ fn main() {
         update_tray();
         maybe_notify_low_battery();
 
-        let (tx, rx): (Sender<()>, Receiver<()>) = channel();
+        let (tx, rx): (Sender<Job>, Receiver<Job>) = channel();
         *TX.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(tx);
         let hwnd_val = TRAY_HWND as usize;
         thread::spawn(move || loop {
@@ -1653,7 +1831,10 @@ fn main() {
                 d(&s.kb) || d(&s.ms)
             };
             let wait = poll_wait_secs(fresh, discharging, charging);
-            let _ = rx.recv_timeout(std::time::Duration::from_secs(wait));
+            // 诊断和刷新在同一线程：诊断期间不读数，跑完回到循环开头立刻补读一次
+            if let Ok(Job::Diagnose) = rx.recv_timeout(std::time::Duration::from_secs(wait)) {
+                run_diagnose(hwnd_val as HWND);
+            }
         });
 
         refresh_icon_rect();
@@ -1773,5 +1954,44 @@ mod tests {
         assert!(d.charging);
         assert!(clear_missing_charge_source(&mut d, &[(0x248A, 0xFA02)]));
         assert!(!d.charging);
+    }
+
+    /// 右键菜单的「设置」是子菜单：销毁父菜单必须连带销毁它，否则每点一次右键漏一个句柄
+    #[test]
+    fn submenu_is_destroyed_together_with_parent_menu() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> HANDLE;
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetGuiResources(h: HANDLE, flags: u32) -> u32;
+        }
+        const GR_USEROBJECTS: u32 = 1;
+        unsafe {
+            let count = || GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+            let before = count();
+            for _ in 0..100 {
+                let menu = CreatePopupMenu();
+                let settings = CreatePopupMenu();
+                AppendMenuW(settings, MF_STRING, MENU_DIAG, wide("设备检测").as_ptr());
+                AppendMenuW(menu, MF_POPUP, settings as usize, wide("设置").as_ptr());
+                AppendMenuW(menu, MF_STRING, MENU_EXIT, wide("退出").as_ptr());
+                DestroyMenu(menu);
+            }
+            assert_eq!(count(), before);
+        }
+    }
+
+    /// 宽度估算只求「宁宽勿窄」：正值、随文字变长而增长
+    #[test]
+    fn menu_width_estimate_grows_with_text() {
+        let short = two_level_menu_width(&["退出"], &["反馈"]);
+        let full = two_level_menu_width(
+            &["立即刷新", "开机自启  ✓", "设置", "退出"],
+            &["设备检测", "反馈", "当前版本 v1.3.7"],
+        );
+        assert!(short > 0);
+        assert!(full > short);
     }
 }
