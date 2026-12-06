@@ -43,7 +43,7 @@ target/release/BatteryTray.exe --diag      # README 诊断命令；端到端验�
 
 | 文件 | 什么时候看 |
 | --- | --- |
-| `docs/HANDOVER.md` | 交接前必读，当前状态快照 |
+| `docs/HANDOVER.md`（本地，已不入库） | 交接前必读，当前状态快照 |
 | `README.md` | 使用说明、协议说明、诊断命令 |
 | `CONTRIBUTING.md` / `FEEDBACK.md` | 提交与测试要求；反馈渠道与诊断文件隐私承诺 |
 | `CHANGELOG.md` / `release-notes/` | 版本变更；每个 tag 的发布说明（CI 必需） |
