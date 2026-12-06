@@ -984,12 +984,18 @@ pub fn read_atk1(path: &[u16]) -> Option<(u8, bool)> {
     Some((level, false))
 }
 
+/// 与键鼠电量无关的外设（音频、摄像头、触摸屏一类）。
+/// 识别与诊断都共用这份名单，避免两处松紧不一致。
+pub(crate) fn unrelated_peripheral(name: &str) -> bool {
+    let n = name.to_lowercase();
+    const BAD: [&str; 7] = ["microphone", "audio", "camera", "webcam", "touch", "vhf", "tablet"];
+    BAD.iter().any(|b| n.contains(b))
+}
+
 /// 候选过滤：只对「长得像键鼠接收器」的接口做探针。
 /// 否则每次刷新都会对麦克风、虚拟触摸屏等设备发帧并等超时，把刷新线程拖死。
 fn plausible(d: &HidPath) -> bool {
-    let n = d.product.to_lowercase();
-    const BAD: [&str; 7] = ["microphone", "audio", "camera", "webcam", "touch", "vhf", "tablet"];
-    if BAD.iter().any(|b| n.contains(b)) {
+    if unrelated_peripheral(&d.product) {
         return false;
     }
     if d.in_len < 8 || d.in_len > 128 {
@@ -1661,6 +1667,7 @@ pub fn probe_report(devices: &[HidPath]) -> String {
             }
         }
     }
+    s.push_str(&skipped_probe_report(devices));
     s.push_str(
         "\n说明：\n\
          · compx 0x4A 的电量在回复 byte[5]、充电位在 byte[6] 高四位\n\
@@ -1671,6 +1678,124 @@ pub fn probe_report(devices: &[HidPath]) -> String {
          把本文件贴进 issue，或者照着写一条 protocols.json 规则即可长期支持。\n",
     );
     s
+}
+
+/// 报表过短而被探针跳过的厂商接口：必须单列出来。
+/// 反馈里整台设备「一行都没有」时，看不出是设备没应答还是我们根本没问。
+fn skipped_probe_report(devices: &[HidPath]) -> String {
+    let mut s = String::new();
+    for d in devices {
+        let vendor = d.usage_page >= 0xFF00;
+        let top = d.usage_page == 0x0001 && d.usage == 0;
+        if !(vendor || top) || d.in_len >= 8 || unrelated_peripheral(&d.product) {
+            continue;
+        }
+        if s.is_empty() {
+            s.push_str("\n跳过以下接口（输入报表不足 8 字节，未发探针帧）：\n");
+        }
+        s.push_str(&format!(
+            "- {:04X}:{:04X} page={:04X} usage={:04X} in={} out={} feat={}  {}\n",
+            d.vid,
+            d.pid,
+            d.usage_page,
+            d.usage,
+            d.in_len,
+            d.out_len,
+            d.feat_len,
+            if d.product.is_empty() { "(无产品名)" } else { &d.product }
+        ));
+    }
+    if !s.is_empty() {
+        s.push_str("（这类接口不发探针帧；如需主动推包的原始报文，运行 --sniff 并在此期间操作设备）\n");
+    }
+    s
+}
+
+/// feature 报表扫描：只读 GetFeature，覆盖输入报表太短、写不了命令的接口。
+/// 与 `--feat` 共用，免得命令行和一键诊断两处输出不一致。
+pub fn feat_report(devices: &[HidPath]) -> String {
+    let mut out = String::new();
+    out.push_str("BatteryTray feature report 扫描（只读，不改设备状态）\n");
+    out.push_str("==================================================\n");
+    for d in devices {
+        if d.feat_len == 0 {
+            if d.usage_page >= 0xFF00 && !unrelated_peripheral(&d.product) {
+                out.push_str(&format!(
+                    "\n== {:04X}:{:04X} page={:04X} usage={:04X} in={} feat=0  {}\n  （无 feature 报表，无法扫描）\n",
+                    d.vid, d.pid, d.usage_page, d.usage, d.in_len, d.product
+                ));
+            }
+            continue;
+        }
+        if d.feat_len > 512 {
+            continue;
+        }
+        let hits = crate::hid::scan_features(&d.path, d.feat_len as usize);
+        if hits.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "\n== {:04X}:{:04X} page={:04X} usage={:04X} in={} feat={}  {}\n",
+            d.vid, d.pid, d.usage_page, d.usage, d.in_len, d.feat_len, d.product
+        ));
+        // 收集表附加文件有大小限制，全 256 个 ID 都回包时只留前 40 条。
+        const MAX_HITS: usize = 40;
+        for (id, v) in hits.iter().take(MAX_HITS) {
+            let n = v.len().min(40);
+            out.push_str(&format!("  id {:02X} -> {:02X?}\n", id, &v[..n]));
+        }
+        if hits.len() > MAX_HITS {
+            out.push_str(&format!("  （共 {} 个 ID 有应答，只列前 {MAX_HITS} 个）\n", hits.len()));
+        }
+    }
+    out.push_str("\n说明：若某个 id 的应答里出现 0x01..0x64 之间且随电量变化的字节，那就是电量字段。\n");
+    out
+}
+
+/// 被动监听候选：厂商页、有输入报表、不是音视频/触摸外设，最多 10 个。
+fn sniff_candidates(devices: &[HidPath]) -> Vec<&HidPath> {
+    devices
+        .iter()
+        .filter(|d| d.usage_page >= 0xFF00 && d.in_len > 0 && !unrelated_peripheral(&d.product))
+        .take(10)
+        .collect()
+}
+
+/// 被动监听报告。候选接口并行监听：串行会把每个接口的等待时间乘以接口数，
+/// 一键诊断等不起；并行后用户只需在一个窗口内操作设备。
+pub fn sniff_report(devices: &[HidPath], seconds: u32) -> String {
+    let cands = sniff_candidates(devices);
+    let mut out = String::new();
+    out.push_str(&format!(
+        "BatteryTray input report 被动监听（只读，共 {seconds} 秒，最多 10 个接口）\n"
+    ));
+    out.push_str("=====================================================\n");
+    out.push_str("重要：监听开始后请摇动鼠标 / 敲几下键盘，否则接收器不发包\n\n");
+    if cands.is_empty() {
+        out.push_str("（没有可监听的厂商接口）\n");
+        return out;
+    }
+    let pkts: Vec<Vec<(u32, Vec<u8>)>> = std::thread::scope(|s| {
+        let hs: Vec<_> = cands
+            .iter()
+            .map(|d| s.spawn(move || crate::hid::sniff(&d.path, seconds)))
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+    for (d, got) in cands.iter().zip(pkts) {
+        out.push_str(&format!(
+            "\n== {:04X}:{:04X} page={:04X} usage={:04X} in={}  {}\n",
+            d.vid, d.pid, d.usage_page, d.usage, d.in_len, d.product
+        ));
+        if got.is_empty() {
+            out.push_str("  （监听期间无数据；必须操作该设备）\n");
+        }
+        for (t, p) in got.iter().take(20) {
+            let k = p.len().min(40);
+            out.push_str(&format!("  +{t:>5}ms  {:02X?}\n", &p[..k]));
+        }
+    }
+    out
 }
 
 /// 单次读数报告：两个槽位各读一次并附原始应答，供实机验收。
@@ -1843,6 +1968,103 @@ mod tests {
         assert_eq!(profile.proto, Proto::Ajazz);
         assert!(iface_ok(profile.proto, &d));
         assert!(id_claim_ok(profile, &d.product_lower()));
+    }
+
+    #[test]
+    fn probe_report_lists_short_vendor_interfaces() {
+        let devices = vec![
+            HidPath {
+                path: vec![1],
+                vid: 0x258A,
+                pid: 0x0049,
+                usage_page: 0xFF00,
+                usage: 0x0001,
+                in_len: 4,
+                out_len: 0,
+                feat_len: 0,
+                product: "TR KL6104".to_string(),
+            },
+            HidPath {
+                path: vec![2],
+                vid: 0x3554,
+                pid: 0xFA09,
+                usage_page: 0xFF02,
+                usage: 0x0002,
+                in_len: 20,
+                out_len: 20,
+                feat_len: 0,
+                product: "2.4G Wireless Receiver".to_string(),
+            },
+        ];
+        let s = skipped_probe_report(&devices);
+        assert!(s.contains("258A:0049"), "{s}");
+        assert!(s.contains("in=4"), "{s}");
+        assert!(!s.contains("3554:FA09"), "{s}");
+    }
+
+    #[test]
+    fn sniff_candidates_take_short_receivers_but_not_audio() {
+        let devices = vec![
+            HidPath {
+                path: vec![1],
+                vid: 0x258A,
+                pid: 0x0049,
+                usage_page: 0xFF00,
+                usage: 0x0001,
+                in_len: 4,
+                out_len: 0,
+                feat_len: 0,
+                product: "TR KL6104".to_string(),
+            },
+            HidPath {
+                path: vec![2],
+                vid: 0x352F,
+                pid: 0x0105,
+                usage_page: 0xFF01,
+                usage: 0x0001,
+                in_len: 64,
+                out_len: 64,
+                feat_len: 0,
+                product: "DGM20 USB Microphone".to_string(),
+            },
+            HidPath {
+                path: vec![3],
+                vid: 0x3554,
+                pid: 0xFA09,
+                usage_page: 0x0001,
+                usage: 0x0006,
+                in_len: 9,
+                out_len: 0,
+                feat_len: 0,
+                product: "2.4G Wireless Receiver".to_string(),
+            },
+            HidPath {
+                path: vec![4],
+                vid: 0x3554,
+                pid: 0xFA09,
+                usage_page: 0xFF04,
+                usage: 0x0002,
+                in_len: 0,
+                out_len: 0,
+                feat_len: 8,
+                product: "2.4G Wireless Receiver".to_string(),
+            },
+            HidPath {
+                path: vec![5],
+                vid: 0x36F9,
+                pid: 0xAA20,
+                usage_page: 0xFF0A,
+                usage: 0x0001,
+                in_len: 65,
+                out_len: 65,
+                feat_len: 0,
+                product: "X7 Receiver 8K".to_string(),
+            },
+        ];
+        let cands = sniff_candidates(&devices);
+        assert_eq!(cands.len(), 2, "{}", cands.len());
+        assert!(cands.iter().any(|d| d.pid == 0x0049));
+        assert!(cands.iter().any(|d| d.product == "X7 Receiver 8K"));
     }
 
     fn g04_interface(pid: u16, product: &str) -> HidPath {

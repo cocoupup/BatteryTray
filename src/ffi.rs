@@ -267,6 +267,9 @@ pub const NIF_SHOWTIP: u32 = 0x80;
 pub const NIIF_INFO: u32 = 0x1;
 pub const NIIF_WARNING: u32 = 0x2;
 pub const NIIF_ERROR: u32 = 0x3;
+pub const MB_OK: u32 = 0x0000_0000;
+pub const MB_ICONINFORMATION: u32 = 0x0000_0040;
+pub const MB_TOPMOST: u32 = 0x0004_0000;
 
 pub const WS_POPUP: u32 = 0x8000_0000;
 pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
@@ -311,6 +314,7 @@ pub const HKEY_CURRENT_USER: usize = 0x8000_0001;
 pub const KEY_SET_VALUE: u32 = 0x0002;
 pub const KEY_QUERY_VALUE: u32 = 0x0001;
 pub const REG_SZ: u32 = 1;
+pub const REG_BINARY: u32 = 3;
 pub const REG_OPTION_NON_VOLATILE: u32 = 0;
 pub const ERROR_SUCCESS: i32 = 0;
 
@@ -375,6 +379,7 @@ extern "system" {
     pub fn InvalidateRect(h: HWND, rc: *const c_void, erase: i32) -> i32;
     pub fn GetDpiForSystem() -> u32;
     pub fn RegisterWindowMessageW(name: *const u16) -> u32;
+    pub fn MessageBoxW(h: HWND, text: *const u16, caption: *const u16, flags: u32) -> i32;
 }
 
 #[repr(C)]

@@ -24,7 +24,7 @@ Windows 自带的电池图标只管笔记本，无线键盘和鼠标还剩多少
 | **充电识别** | 充电时电量条变琥珀色、中央显示闪电，卡片标注「充电中」 |
 | **低电量提醒** | 键盘或鼠标电量降到 20% 时弹出一次系统通知            |
 | **一键诊断** | 右键「设置 → 设备检测」生成诊断日志，反馈不用敲命令行 |
-| **开机自启** | 写入 `HKCU\...\Run`，右键菜单可关          |
+| **开机自启** | 写入 `HKCU\...\Run`，并清掉 Windows「启动应用」里的禁用标记；右键菜单可关 |
 | **不联网**  | 没有网络代码，不写日志，纯本地读取                 |
 
 ## 快速开始
@@ -137,10 +137,12 @@ cargo build --release
 
 | 命令 | 产物 | 用途 |
 | --- | --- | --- |
-| `BatteryTray.exe --diag` | `diag.txt` | 一键诊断：合并下面扫描、读数、探针等报告，另加版本与系统信息（右键菜单「设备检测」同款） |
+| `BatteryTray.exe --diag` | `diag.txt` | 一键诊断：合并扫描、读数、探针、feature 扫描、被动监听等报告，另加版本与系统信息（右键菜单「设备检测」同款）；被动监听前会弹窗提示摇鼠标 / 敲键盘，自动化可加 `--no-prompt` |
 | `BatteryTray.exe --read` | `read.txt` | 两个槽位各读一次，打印电量与原始应答，用来确认某型号到底通不通 |
 | `BatteryTray.exe --scan` | `scan_bt.txt` | 列出全部 HID 接口（VID:PID / usage / 长度 / 产品名）＋识别结果＋内置型号表 |
-| `BatteryTray.exe --probe` | `probe_raw.txt` | 对候选接口逐族发只读帧，输出原始应答，用来定位新协议 |
+| `BatteryTray.exe --probe` | `probe_raw.txt` | 对候选接口逐族发只读帧，输出原始应答，用来定位新协议；输入报表不足 8 字节的厂商接口不写帧，单列在后 |
+| `BatteryTray.exe --feat` | `feat.txt` | feature 报表全 ID 扫描，输入报表太短、写不了命令的接口靠它拿数据 |
+| `BatteryTray.exe --sniff` | `sniff.txt` | 并行被动监听厂商接口 6 秒（期间摇鼠标 / 敲键盘），看有没有主动推送的电量 |
 | `BatteryTray.exe --bt` | `bt.txt` | 蓝牙设备电量＋SetupAPI 通道自检（区分「没有蓝牙设备」和「程序读不到」） |
 | `BatteryTray.exe --rules` | `rules.txt` | 列出 `protocols.json` 的加载路径与每条规则（加型号先看这个） |
 | `BatteryTray.exe --kbraw` | `kbraw.txt` | 连续读键盘应答，核对电量字段可信度 |

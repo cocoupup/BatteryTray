@@ -1,4 +1,4 @@
-BatteryTray v1.3.7
+BatteryTray v1.3.8
 ===============
 
 让无线键盘和鼠标的电量，显示在任务栏托盘里。
@@ -105,7 +105,8 @@ v1.3.0 起按协议族适配，不再逐个型号写死，同方案的键鼠插�
    https://docs.qq.com/form/page/DV0tycVFadE14ZXhK
    或加 QQ 群：1020635872
 
-  一键诊断 = 一次生成下面扫描 + 读数 + 探针的全部内容：
+  一键诊断 = 一次生成下面全部内容（含 feature 扫描和被动监听；
+  第 6 节会弹窗提示摇鼠标 / 敲键盘，自动化可加 --no-prompt 跳过弹窗）：
   BatteryTray.exe --diag     生成 diag.txt       合并诊断日志（含版本和系统信息）
 
   BatteryTray.exe --read     生成 read.txt       两个槽位各读一次，含原始应答

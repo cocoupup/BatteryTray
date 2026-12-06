@@ -161,6 +161,23 @@ fn show_notification(title: &str, message: &str, flags: u32) {
     }
 }
 
+/// 被动监听前提示用户动手：不操作设备，接收器不会发包，这一节就白跑。
+/// 自动化场景用 `--diag --no-prompt` 跳过弹窗。
+pub(crate) fn prompt_operate_devices(seconds: u32) {
+    let text = wide(&format!(
+        "接下来 {seconds} 秒会监听设备回包。\n\n点「确定」后请立即摇动鼠标、敲几下键盘，否则接收器不会发包。"
+    ));
+    let title = wide("BatteryTray · 设备检测");
+    unsafe {
+        MessageBoxW(
+            ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
+        );
+    }
+}
+
 fn show_low_battery_notification(message: &str) {
     show_notification("BatteryTray · 低电量提醒", message, NIIF_WARNING);
 }
@@ -1223,7 +1240,9 @@ fn exe_path() -> String {
     }
 }
 
-pub(crate) fn autostart_enabled() -> bool {
+/// Run 键里有没有这一条。注意：Run 键在，Windows 也可能不启动——
+/// 「启动应用」页另有一套开关，见 `startup_approved_flag`。
+fn run_value_exists() -> bool {
     unsafe {
         let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
         let mut key: usize = 0;
@@ -1238,6 +1257,63 @@ pub(crate) fn autostart_enabled() -> bool {
         RegCloseKey(key);
         rc == ERROR_SUCCESS
     }
+}
+
+/// Windows「启动应用」的开关位。最低位为 1 表示被关掉：
+/// 实测 01/03/07 关，00/02/06 开；没有这条记录按默认启用算。
+fn startup_flag_disabled(flag: Option<u8>) -> bool {
+    flag.is_some_and(|f| f & 0x01 != 0)
+}
+
+/// 读「启动应用」里的标志字节；没有记录（或读不到）返回 None。
+fn startup_approved_flag() -> Option<u8> {
+    unsafe {
+        let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+        let mut key: usize = 0;
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != ERROR_SUCCESS {
+            return None;
+        }
+        let name = wide("BatteryTray");
+        let mut buf = [0u8; 16];
+        let mut size: u32 = buf.len() as u32;
+        let mut ty: u32 = 0;
+        let rc = RegQueryValueExW(key, name.as_ptr(), ptr::null_mut(), &mut ty, buf.as_mut_ptr(), &mut size);
+        RegCloseKey(key);
+        if rc != ERROR_SUCCESS || size < 4 || ty != REG_BINARY {
+            return None;
+        }
+        Some(buf[0])
+    }
+}
+
+/// 清掉「启动应用」里的关闭标记，否则 Run 键在也不会开机启动。
+fn clear_startup_approved() {
+    unsafe {
+        let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+        let mut key: usize = 0;
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_SET_VALUE, &mut key) != ERROR_SUCCESS {
+            return;
+        }
+        let name = wide("BatteryTray");
+        RegDeleteValueW(key, name.as_ptr());
+        RegCloseKey(key);
+    }
+}
+
+pub(crate) fn autostart_enabled() -> bool {
+    run_value_exists() && !startup_flag_disabled(startup_approved_flag())
+}
+
+/// 诊断用：区分「没设自启」和「设了但被 Windows 启动项开关关掉」，
+/// 后者光看 Run 键会被误报成「开」。
+pub(crate) fn autostart_status() -> &'static str {
+    if !run_value_exists() {
+        return "关";
+    }
+    if startup_flag_disabled(startup_approved_flag()) {
+        return "关（Windows 启动项已禁用）";
+    }
+    "开"
 }
 
 fn set_autostart(on: bool) {
@@ -1258,6 +1334,8 @@ fn set_autostart(on: bool) {
                 val.as_ptr() as *const u8,
                 (val.len() * 2) as u32,
             );
+            // 只写 Run 键不够：Windows「启动应用」里可能还留着关闭标记
+            clear_startup_approved();
         } else {
             RegDeleteValueW(key, name.as_ptr());
         }
@@ -1594,7 +1672,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--diag") {
         // 与右键菜单「设置 → 设备检测」相同的日志，写到当前目录
-        let _ = std::fs::write("diag.txt", diag::log_text());
+        // 被动监听要在运行中提示用户操作设备；自动化跑用 --no-prompt 跳过弹窗。
+        let prompt = !args.iter().any(|a| a == "--no-prompt");
+        let _ = std::fs::write("diag.txt", diag::log_text(prompt));
         return;
     }
     if args.iter().any(|a| a == "--scan") {
@@ -1622,70 +1702,11 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--feat") {
-        let mut out = String::new();
-        out.push_str("BatteryTray feature report 扫描（只读，不改设备状态）
-");
-        out.push_str("==================================================
-");
-        for d in hid::enumerate() {
-            if d.feat_len == 0 || d.feat_len > 512 {
-                continue;
-            }
-            let hits = hid::scan_features(&d.path, d.feat_len as usize);
-            if hits.is_empty() {
-                continue;
-            }
-            out.push_str(&format!(
-                "
-== {:04X}:{:04X} page={:04X} usage={:04X} in={} feat={}  {}
-",
-                d.vid, d.pid, d.usage_page, d.usage, d.in_len, d.feat_len, d.product
-            ));
-            for (id, v) in hits {
-                let n = v.len().min(40);
-                out.push_str(&format!("  id {:02X} -> {:02X?}
-", id, &v[..n]));
-            }
-        }
-        out.push_str("
-说明：若某个 id 的应答里出现 0x01..0x64 之间且随电量变化的字节，那就是电量字段。
-");
-        let _ = std::fs::write("feat.txt", out);
+        let _ = std::fs::write("feat.txt", profiles::feat_report(&hid::enumerate()));
         return;
     }
     if args.iter().any(|a| a == "--sniff") {
-        let mut out = String::new();
-        out.push_str("BatteryTray input report 被动监听（只读，每接口 6 秒，最多 6 个接口）
-");
-        out.push_str("=====================================================
-");
-        out.push_str("重要：监听开始后请摇动鼠标 / 敲几下键盘，否则接收器不发包
-
-");
-        let mut n = 0;
-        for d in hid::enumerate() {
-            if d.usage_page < 0xFF00 || d.in_len < 8 || n >= 6 {
-                continue;
-            }
-            n += 1;
-            out.push_str(&format!(
-                "
-== {:04X}:{:04X} page={:04X} usage={:04X} in={}  {}
-",
-                d.vid, d.pid, d.usage_page, d.usage, d.in_len, d.product
-            ));
-            let pkts = hid::sniff(&d.path, 6);
-            if pkts.is_empty() {
-                out.push_str("  （6 秒内无数据；监听期间必须操作该设备）
-");
-            }
-            for (t, p) in pkts.iter().take(20) {
-                let k = p.len().min(40);
-                out.push_str(&format!("  +{:>5}ms  {:02X?}
-", t, &p[..k]));
-            }
-        }
-        let _ = std::fs::write("sniff.txt", out);
+        let _ = std::fs::write("sniff.txt", profiles::sniff_report(&hid::enumerate(), 6));
         return;
     }
     if args.iter().any(|a| a == "--bt") {
@@ -1851,6 +1872,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_approved_low_bit_means_disabled() {
+        // 00/02/06 是 Windows 启动页写过的启用态，01/03/07 是关闭态
+        for flag in [0x00u8, 0x02, 0x06] {
+            assert!(!startup_flag_disabled(Some(flag)), "{flag:#04X}");
+        }
+        for flag in [0x01u8, 0x03, 0x07] {
+            assert!(startup_flag_disabled(Some(flag)), "{flag:#04X}");
+        }
+        assert!(!startup_flag_disabled(None));
+    }
 
     #[test]
     fn stale_only_after_five_minutes() {

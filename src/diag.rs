@@ -1,6 +1,7 @@
 // 一键诊断日志。右键菜单「设置 → 设备检测」和命令行 `--diag` 共用：
-// 把扫描、读数、协议探针这几份报告合并进一个文件，用户不必再去敲命令行。
-// 各节内容与依次运行 `--scan` `--bt` `--read` `--probe` 相同，另加版本、系统信息和两份本地缓存。
+// 把扫描、读数、协议探针、feature 扫描、被动监听这几份报告合并进一个文件，用户不必再去敲命令行。
+// 各节内容与依次运行 `--scan` `--bt` `--read` `--probe` `--feat` `--sniff` 相同，另加版本、系统信息和两份本地缓存。
+// 被动监听那节会弹窗提示用户操作设备；命令行加 `--no-prompt` 可跳过弹窗。
 // 只写设备产品名、VID:PID 和原始报文，不写文件路径和用户名，用户可以放心上传。
 use crate::ffi::*;
 use std::path::PathBuf;
@@ -110,9 +111,12 @@ fn cached_text(name: &str) -> String {
     std::fs::read_to_string(app_dir().join(name)).unwrap_or_else(|_| "（文件不存在）\n".to_string())
 }
 
+/// 被动监听的时长：弹窗后用户还要反应一下，比单独跑 --sniff 的 6 秒留一点余量。
+const SNIFF_SECONDS: u32 = 8;
+
 /// 日志正文。各节共用同一份枚举结果，顺序与命令行一致：
 /// 先扫描（会触发识别和记忆），再读数，最后探针。
-fn log_text_at(now: &SYSTEMTIME) -> String {
+fn log_text_at(now: &SYSTEMTIME, prompt: bool) -> String {
     let t0 = unsafe { GetTickCount64() };
     let devices = crate::hid::enumerate();
 
@@ -122,7 +126,7 @@ fn log_text_at(now: &SYSTEMTIME) -> String {
     s.push_str(&format!("生成时间：{}\n", clock_text(now)));
     s.push_str(&format!("程序版本：v{}\n", crate::VERSION));
     s.push_str(&format!("系统版本：{}\n", os_version()));
-    s.push_str(&format!("开机自启：{}\n", if crate::autostart_enabled() { "开" } else { "关" }));
+    s.push_str(&format!("开机自启：{}\n", crate::autostart_status()));
     s.push_str(&format!("任务栏主题：{}", if crate::taskbar_is_light() { "浅色" } else { "深色" }));
     s.push_str("\n提交方法：右键托盘图标 → 设置 → 反馈，把本文件上传到收集表。\n");
     s.push_str("隐私：本文件只有设备产品名、VID:PID 和原始报文，不含文件路径和用户名，公开前可以先看一眼。\n");
@@ -137,24 +141,40 @@ fn log_text_at(now: &SYSTEMTIME) -> String {
     let used = (unsafe { GetTickCount64() } - t) as f32 / 1000.0;
     section(&mut s, &format!("4. 原始报文探针（{used:.1} 秒）"), &probe);
 
-    section(&mut s, "5. 自定义规则", &rules_text());
-    section(&mut s, "6. 学习缓存 devices.txt", &cached_text("devices.txt"));
-    section(&mut s, "7. 上次状态 last.txt", &cached_text("last.txt"));
+    // feature 通道是「输入报表太短」时唯一问得到原始数据的地方，
+    // 并进一键诊断，这类设备就不用再单独跑 --feat。
+    let tf = unsafe { GetTickCount64() };
+    let feat = crate::profiles::feat_report(&devices);
+    let feat_used = (unsafe { GetTickCount64() } - tf) as f32 / 1000.0;
+    section(&mut s, &format!("5. feature 报表（{feat_used:.1} 秒）"), &feat);
+
+    // 被动监听要用户现场操作：弹窗说明该做什么，再开监听窗口。
+    if prompt {
+        crate::prompt_operate_devices(SNIFF_SECONDS);
+    }
+    let ts = unsafe { GetTickCount64() };
+    let sniff = crate::profiles::sniff_report(&devices, SNIFF_SECONDS);
+    let sniff_used = (unsafe { GetTickCount64() } - ts) as f32 / 1000.0;
+    section(&mut s, &format!("6. 被动监听（{sniff_used:.1} 秒）"), &sniff);
+
+    section(&mut s, "7. 自定义规则", &rules_text());
+    section(&mut s, "8. 学习缓存 devices.txt", &cached_text("devices.txt"));
+    section(&mut s, "9. 上次状态 last.txt", &cached_text("last.txt"));
 
     let secs = (unsafe { GetTickCount64() } - t0) as f32 / 1000.0;
     s.push_str(&format!("\n—— 日志生成完毕，耗时 {secs:.1} 秒 ——\n"));
     s
 }
 
-/// 生成日志正文（命令行 `--diag` 用）。
-pub fn log_text() -> String {
-    log_text_at(&local_time())
+/// 生成日志正文（命令行 `--diag` 用）。`prompt` 为假时跳过被动监听前的操作提示。
+pub fn log_text(prompt: bool) -> String {
+    log_text_at(&local_time(), prompt)
 }
 
 /// 生成日志并写进用户数据目录，文件名带时间戳，返回路径。
 pub fn generate() -> Result<PathBuf, String> {
     let now = local_time();
-    let text = log_text_at(&now);
+    let text = log_text_at(&now, true);
     let dir = app_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("diag-{}.txt", stamp(&now)));
