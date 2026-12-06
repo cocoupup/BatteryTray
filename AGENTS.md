@@ -1,7 +1,7 @@
 # AGENTS.md
 ## 项目一句话
 
-BatteryTray：Windows 托盘里显示一把无线键盘和一只无线鼠标电量的单文件工具（Rust，手写 Win32 FFI），代码版本 1.3.8（未发版），已发布 v1.3.7。
+BatteryTray：Windows 托盘里显示一把无线键盘和一只无线鼠标电量的单文件工具（Rust，手写 Win32 FFI），v1.3.8 已发布。
 
 ## 硬约束
 
