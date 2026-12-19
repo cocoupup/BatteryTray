@@ -65,6 +65,9 @@ pub enum Proto {
     AtkV75,
     /// ATK / VXE 星闪「NK mouse NANO」dongle：373B:1216，FF05:0001，report 0x08，sum 在 byte[1]
     AtkNk,
+    /// YJX-CHIP 系鼠标（AJAZZ AJ139 V2 MC / MCHOSE G7 / Smailwolf RS7 等）：
+    /// vendor 集合 FF01:0010，无编号 64 字节报表，请求 55 30 A5 …，应答 AA 30 …
+    Yjx,
     /// 雷蛇：VID 1532，91 字节 feature，class 0x07 / id 0x80
     Razer,
     /// 罗技 HID++ 1.0 / 2.0：VID 046D，特性现场发现，免型号表
@@ -90,6 +93,7 @@ impl Proto {
             Proto::McHose => "mchose",
             Proto::AtkV75 => "atkv75",
             Proto::AtkNk => "atknk",
+            Proto::Yjx => "yjx",
             Proto::Razer => "razer",
             Proto::Hidpp => "hidpp",
             Proto::Rule => "rule",
@@ -110,6 +114,7 @@ impl Proto {
             "mchose" => Some(Proto::McHose),
             "atkv75" => Some(Proto::AtkV75),
             "atknk" => Some(Proto::AtkNk),
+            "yjx" => Some(Proto::Yjx),
             "razer" => Some(Proto::Razer),
             "hidpp" | "logitech" => Some(Proto::Hidpp),
             "rule" | "json" => Some(Proto::Rule),
@@ -131,6 +136,7 @@ impl Proto {
             Proto::McHose => "MCHOSE",
             Proto::AtkV75 => "ATK V75X",
             Proto::AtkNk => "ATK 星闪",
+            Proto::Yjx => "YJX-CHIP",
             Proto::Razer => "Razer",
             Proto::Hidpp => "罗技 HID++",
             Proto::Rule => "自定义规则",
@@ -264,6 +270,18 @@ pub const PROFILES: &[Profile] = &[
         note: "协议按参考项目真机记录",
         verified: false,
     },
+    Profile {
+        name: "YJX-CHIP",
+        full: "YJX-CHIP 接收器鼠标（AJAZZ AJ139 V2 / MCHOSE G7 等）",
+        slot: Slot::Mouse,
+        proto: Proto::Yjx,
+        // A8A5 是 2.4G 接收器，A8A4 是插线后的直连。PID 被多个品牌共用，
+        // 产品名只有 USB Receiver，卡片只能按芯片族称呼，不写具体品牌。
+        ids: &[(0xA8A5, 0x2255), (0xA8A4, 0x2255)],
+        hints: &[],
+        note: "参考项目真机确认",
+        verified: true,
+    },
 ];
 
 #[derive(Clone)]
@@ -394,6 +412,7 @@ pub fn iface_ok(proto: Proto, d: &HidPath) -> bool {
         Proto::Rongyuan => d.usage_page == 0xFFFF && d.usage == 0x0002 && d.feat_len >= 7,
         Proto::Cherry | Proto::AtkV75 => d.usage_page == 0xFF1C && d.usage == 0x0092 && d.in_len >= 32,
         Proto::McHose => d.usage_page == 0xFF01 && d.usage == 0x0001 && d.feat_len >= 65,
+        Proto::Yjx => d.usage_page == 0xFF01 && d.usage == 0x0010 && d.in_len >= 65 && d.out_len >= 65,
         Proto::AtkNk => d.usage_page == 0xFF05 && d.usage <= 0x0001 && d.out_len >= 64,
         Proto::Razer => d.feat_len == 91,
         Proto::Hidpp => {
@@ -592,6 +611,7 @@ pub fn read(proto: Proto, path: &[u16], alt: Option<&[u16]>, slot: Slot, sub: u8
         Proto::McHose => read_mchose(path),
         Proto::AtkV75 => read_atk_v75(path),
         Proto::AtkNk => read_atk_nk(path),
+        Proto::Yjx => read_yjx(path),
         Proto::Razer => read_razer(path),
         Proto::Hidpp => read_hidpp(path, alt, sub),
         Proto::Rule => rules::read_by_index(sub as usize, path),
@@ -843,6 +863,49 @@ pub fn read_atk_nk(path: &[u16]) -> Option<(u8, bool)> {
     }
     let chg = query(path, 0x0F) == Some(1);
     Some((lvl, chg))
+}
+
+/// YJX-CHIP 系鼠标：无编号 64 字节报表，请求 55 30 A5 …，应答 AA 30 …，
+/// 电量在 byte[8]，byte[9] 非 0 表示 USB 供电。
+pub fn read_yjx(path: &[u16]) -> Option<(u8, bool)> {
+    retry_once(&|| read_yjx_once(path))
+}
+
+/// 请求帧：report id 0 + 命令字节，补零到 65 字节（与接口的输出报表等长）。
+fn yjx_frame(cmd: &[u8; 8]) -> [u8; 65] {
+    let mut f = [0u8; 65];
+    f[1..9].copy_from_slice(cmd);
+    f
+}
+
+/// 与 parse_ajazz 同理：Windows 的读回可能带一个 0 前缀（无编号报表的 report id 字节）。
+/// 接收器还会主动上报 AA FA / AA ED 等无关报文，只认 AA 30 开头的。
+fn parse_yjx(b: &[u8]) -> Option<(u8, bool)> {
+    let p = if b.starts_with(&[0xAA, 0x30]) {
+        b
+    } else if b.starts_with(&[0x00, 0xAA, 0x30]) {
+        &b[1..]
+    } else {
+        return None;
+    };
+    if p.len() < 10 || p[8] > 100 {
+        return None;
+    }
+    Some((p[8], p[9] != 0))
+}
+
+fn read_yjx_once(path: &[u16]) -> Option<(u8, bool)> {
+    let hit = |b: &[u8]| parse_yjx(b).is_some();
+    // 两份参考记录的请求第 3 字节不同：HaloBattery 在 MCHOSE G7 真机上确认过 0B，
+    // ajazz-aj139-macos 发的是 2E，所以先发已确认的，无应答再试另一种。
+    let confirmed = yjx_frame(&[0x55, 0x30, 0xA5, 0x0B, 0x2E, 0x01, 0x01, 0x01]);
+    let other = yjx_frame(&[0x55, 0x30, 0xA5, 0x2E, 0x2E, 0, 0, 0]);
+    let r = match hid::exchange1(path, &confirmed, &hit, 700) {
+        Some(r) => r,
+        None => hid::exchange1(path, &other, &hit, 800)?,
+    };
+    let (lvl, chg) = parse_yjx(&r)?;
+    accept_level(lvl, chg, &r)
 }
 
 /// 雷蛇：91 字节 feature（report id 0），class 0x07，id 0x80 电量 / 0x84 充电。
@@ -1133,6 +1196,12 @@ fn probe(d: &HidPath) -> Vec<(Slot, Proto, u8)> {
     // 249A / 248A 鼠标：33 字节顶层集合，先于通用 Compx / Telink 探测。
     if iface_ok(Proto::Ajazz, d) && read_ajazz(&d.path).is_some() {
         out.push((Slot::Mouse, Proto::Ajazz, 0));
+        return out;
+    }
+
+    // YJX-CHIP 系鼠标（AJAZZ AJ139 V2 / MCHOSE G7 等）
+    if iface_ok(Proto::Yjx, d) && read_yjx(&d.path).is_some() {
+        out.push((Slot::Mouse, Proto::Yjx, 0));
         return out;
     }
 
@@ -1645,6 +1714,9 @@ pub fn probe_report(devices: &[HidPath]) -> String {
         if d.usage_page == 0xFF01 && d.feat_len >= 65 {
             show("mchose 0x12", read_mchose(&d.path), &mut s);
         }
+        if iface_ok(Proto::Yjx, d) {
+            show("yjx 55 30", read_yjx(&d.path), &mut s);
+        }
         if d.usage_page == 0xFFFF && d.usage == 0x0002 && d.feat_len >= 7 {
             s.push_str(&fmt_exchange("rongyuan F7", rongyuan_status(&d.path)));
         }
@@ -1675,6 +1747,7 @@ pub fn probe_report(devices: &[HidPath]) -> String {
          · ajazz 0x10 的电量在回复 byte[13]、byte[12] 为充电、byte[14] 为鼠标在线\n\
          · atk 系在 72..07 锚点之后第 6 字节\n\
          · sonix 在 byte[4]、semico 在 byte[6]、cherry 在 byte[8]、mchose 在取反后的 p[9]\n\
+         · yjx 在 AA 30 回包的 byte[8]，byte[9] 为 USB 供电\n\
          把本文件贴进 issue，或者照着写一条 protocols.json 规则即可长期支持。\n",
     );
     s
@@ -1968,6 +2041,69 @@ mod tests {
         assert_eq!(profile.proto, Proto::Ajazz);
         assert!(iface_ok(profile.proto, &d));
         assert!(id_claim_ok(profile, &d.product_lower()));
+    }
+
+    /// YJX-CHIP 回包（HaloBattery 在 MCHOSE G7 上的真机记录）：
+    /// AA 30 A5 xx 0A 01 01 01 <电量> <USB 供电>，byte[3] 接收器与插线时不同，不参与判断。
+    #[test]
+    fn yjx_reply_accepts_both_report_layouts() {
+        let dongle = [0xAAu8, 0x30, 0xA5, 0x0B, 0x0A, 0x01, 0x01, 0x01, 0x2E, 0x00, 0x00, 0x00];
+        assert_eq!(parse_yjx(&dongle), Some((46, false)));
+        let cable = [0xAAu8, 0x30, 0xA5, 0x3C, 0x0A, 0x01, 0x01, 0x01, 0x2E, 0x01, 0x00, 0x00];
+        assert_eq!(parse_yjx(&cable), Some((46, true)));
+
+        let mut with_prefix = [0u8; 13];
+        with_prefix[1..].copy_from_slice(&dongle);
+        assert_eq!(parse_yjx(&with_prefix), Some((46, false)));
+    }
+
+    /// Smailwolf RS7 反馈日志里被动监听抓到的帧：接收器主动上报的 AA FA 报文，
+    /// byte[4] 恰好是 0x64，不能当成 100%。
+    #[test]
+    fn yjx_reply_rejects_unrelated_push_reports() {
+        let mut push = [0u8; 38];
+        push[1..11].copy_from_slice(&[0xAA, 0xFA, 0xAE, 0x64, 0x38, 0x01, 0x01, 0x01, 0xD0, 0x59]);
+        assert!(parse_yjx(&push).is_none());
+
+        // 无关报文的 byte[8..9] 长得像电量也不行，必须靠 AA 30 头把关
+        push[9] = 0x50;
+        push[10] = 0x00;
+        assert!(parse_yjx(&push).is_none());
+
+        let over = [0xAAu8, 0x30, 0xA5, 0x0B, 0x0A, 0x01, 0x01, 0x01, 0x65, 0x00];
+        assert!(parse_yjx(&over).is_none()); // 101%
+        assert!(parse_yjx(&[0xAA, 0x30, 0xA5]).is_none()); // 太短
+    }
+
+    #[test]
+    fn yjx_frame_layout() {
+        let f = yjx_frame(&[0x55, 0x30, 0xA5, 0x0B, 0x2E, 0x01, 0x01, 0x01]);
+        assert_eq!(f.len(), 65);
+        assert_eq!(&f[..9], &[0x00, 0x55, 0x30, 0xA5, 0x0B, 0x2E, 0x01, 0x01, 0x01]);
+        assert!(f[9..].iter().all(|b| *b == 0));
+    }
+
+    /// RS7 反馈日志里的接收器：FF01:0010 是电量通道，同接收器的 FF05 / FF06 接口不能套用。
+    #[test]
+    fn yjx_receiver_matches_profile_interface() {
+        let d = HidPath {
+            path: vec![0],
+            vid: 0xA8A5,
+            pid: 0x2255,
+            usage_page: 0xFF01,
+            usage: 0x0010,
+            in_len: 65,
+            out_len: 65,
+            feat_len: 0,
+            product: "USB Receiver".to_string(),
+        };
+        let profile = profile_of(&d).unwrap();
+        assert_eq!(profile.proto, Proto::Yjx);
+        assert!(iface_ok(profile.proto, &d));
+        assert!(id_claim_ok(profile, &d.product_lower()));
+
+        let other = HidPath { usage_page: 0xFF06, usage: 0x0002, in_len: 64, out_len: 64, ..d };
+        assert!(!iface_ok(Proto::Yjx, &other));
     }
 
     #[test]

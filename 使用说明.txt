@@ -1,4 +1,4 @@
-BatteryTray v1.3.8
+BatteryTray v1.3.9
 ===============
 
 让无线键盘和鼠标的电量，显示在任务栏托盘里。
@@ -66,6 +66,7 @@ v1.3.0 起按协议族适配，不再逐个型号写死，同方案的键鼠插�
 - 荣源接收器（Attack Shark / 黑爵 / 部分 MSI，一条查询同时给键盘和鼠标）
 - CHERRY MX 3.0S Wireless
 - MCHOSE 鼠标（L7 / M7 / A7 / K7、A5 V2 Ultra）
+- YJX-CHIP 接收器鼠标（AJAZZ AJ139 V2 / MCHOSE G7 / Smailwolf RS7 等，接收器 A8A5:2255）
 - ATK V75X 键盘、ATK / VXE 星闪鼠标（NK NANO dongle）
 - 雷蛇无线键鼠（126 个键盘型号 + 鼠标）
 - 罗技全系（HID++ 1.0 / 2.0，一个接收器挂多台也能分开显示）

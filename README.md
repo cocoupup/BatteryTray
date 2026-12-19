@@ -58,6 +58,7 @@ Windows 自带的电池图标只管笔记本，无线键盘和鼠标还剩多少
 | ATK V75X | 键盘 | `320F:5088` / `5055` | ATK V75X | 未实测 |
 | ATK / VXE 星闪（NK NANO dongle） | 鼠标 | `373B:1216` | ATK 星闪 | 未实测 |
 | MCHOSE L7 / M7 / A7 / K7、A5 V2 Ultra | 鼠标 | `5253:*` / `3837:100C` 等 | MCHOSE | 未实测 |
+| YJX-CHIP 接收器鼠标（AJAZZ AJ139 V2 / MCHOSE G7 / Smailwolf RS7 等） | 鼠标 | `A8A5:2255` / `A8A4:2255`（有线） | YJX-CHIP | 实测 |
 | 罗技全系（Unifying / Bolt / LIGHTSPEED / 有线 / 蓝牙） | 键盘鼠标 | `046D:*` | HID++ 1.0 / 2.0 | 未实测 |
 | 雷蛇无线键鼠（PID 表 126 个键盘 + 鼠标） | 键盘鼠标 | `1532:*` | Razer | 未实测 |
 | Attack Shark、黑爵、部分 MSI 的 2.4G 接收器 | 键盘 + 鼠标 | 81 个 VID:PID | 荣源双槽 | 未实测 |
