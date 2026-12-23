@@ -268,12 +268,12 @@ fn load() -> Loaded {
                 }
                 Err(why) => {
                     let name = item.get("name").and_then(|s| s.as_str()).unwrap_or("");
-                    let name = if name.is_empty() {
+                    let label = if name.is_empty() {
                         format!("第 {} 条规则", n + 1)
                     } else {
-                        format!("「{name}」")
+                        format!("规则「{name}」")
                     };
-                    issues.push(format!("{place} 规则{name}被忽略：{why}"));
+                    issues.push(format!("{place} {label}被忽略：{why}"));
                 }
             }
         }

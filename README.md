@@ -149,6 +149,8 @@ cargo build --release
 | `BatteryTray.exe --kbraw` | `kbraw.txt` | 连续读键盘应答，核对电量字段可信度 |
 | `BatteryTray.exe --kbcmd 0x05` | `kbcmd.txt` | 向键盘发任意只读命令并打印应答 |
 
+> 诊断命令会直接访问 HID 设备：托盘程序或另一个诊断命令正在运行时请先退出/等它结束再执行，否则会提示并返回退出码 2（`--rules`、`--bt` 只读枚举，不受限制）。除 `--kbraw`、`--kbcmd` 外，表中 8 条诊断命令（含 `--rules`）的产物写入失败时会报错并返回非零退出码；`--kbcmd`、`--kbraw`、`--kbfeat`、`--dump`、`--fonttest` 属调试入口，仍为尽力写入、失败不提示。
+
 ### 界面
 
 不用任何 UI 框架，全部自绘：

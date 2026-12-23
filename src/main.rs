@@ -14,7 +14,7 @@ use ffi::*;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 
@@ -1011,12 +1011,19 @@ fn synthetic_backdrop(w: i32, h: i32) -> Backdrop {
 
 static mut BACKDROP: Option<Backdrop> = None;
 
+/// 缓存能否复用：几何相同，且卡片正在显示（此刻重抓会把卡片自己拍进去，同一几何的旧缓存仍是正确背景）
+/// 或缓存还新鲜。否则每次刷新都要「藏卡片 → 抓屏 → 重建」，悬停时肉眼可见地闪。
+fn backdrop_reusable(same_geom: bool, card_visible: bool, age_ms: u64) -> bool {
+    same_geom && (card_visible || age_ms < 1200)
+}
+
 #[allow(static_mut_refs)]
 fn backdrop_for(x: i32, y: i32, w: i32, h: i32) -> Backdrop {
     unsafe {
         let now = GetTickCount64();
         if let Some(b) = BACKDROP.as_ref() {
-            if b.x == x && b.y == y && b.w == w && b.h == h && now.saturating_sub(b.t) < 1200 {
+            let same = b.x == x && b.y == y && b.w == w && b.h == h;
+            if backdrop_reusable(same, CARD_VISIBLE, now.saturating_sub(b.t)) {
                 return b.clone();
             }
         }
@@ -1503,8 +1510,45 @@ fn send_job(job: Job) -> bool {
     s.send(job).is_ok()
 }
 
+/// 是否有已经排队、还没被刷新线程消费的 Refresh（合并重复请求用）
+static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+/// 上一次被接受的设备变化时间戳（GetTickCount64）
+static DEVICE_CHANGE_AT: AtomicU64 = AtomicU64::new(0);
+/// 设备变化前缘防抖窗口：插拔瞬间系统会连发多条 WM_DEVICECHANGE
+const DEVICE_CHANGE_DEBOUNCE_MS: u64 = 300;
+
+/// 合并重复的刷新请求：队列里最多压一个 Refresh，避免悬停/插拔时连续跑多轮完整 HID 扫描。
+/// 发送失败（通道断开或 TX 尚未写入）时立刻复位标志：否则标志永远停在 true，
+/// 之后所有刷新请求都会被合并逻辑丢弃，界面再也不刷新。
+fn queue_refresh(pending: &AtomicBool, send: impl FnOnce() -> bool) -> bool {
+    if pending.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    if !send() {
+        pending.store(false, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
 fn request_refresh() {
-    send_job(Job::Refresh);
+    queue_refresh(&REFRESH_PENDING, || send_job(Job::Refresh));
+}
+
+fn device_change_allowed(now: u64, last: u64) -> bool {
+    now.saturating_sub(last) >= DEVICE_CHANGE_DEBOUNCE_MS
+}
+
+/// WM_DEVICECHANGE 是系统级广播（任何设备变动都会来）：只在设备节点变化时处理，
+/// 并做 300ms 前缘防抖，避免插拔瞬间在 UI 线程反复枚举 HID 设备树。
+fn on_device_nodes_changed() {
+    let now = unsafe { GetTickCount64() };
+    if !device_change_allowed(now, DEVICE_CHANGE_AT.load(Ordering::Relaxed)) {
+        return;
+    }
+    DEVICE_CHANGE_AT.store(now, Ordering::Relaxed);
+    clear_removed_charge_sources();
+    request_refresh();
 }
 
 static DIAG_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -1695,8 +1739,9 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             0
         }
         WM_DEVICECHANGE => {
-            clear_removed_charge_sources();
-            request_refresh();
+            if wp as u32 == DBT_DEVNODES_CHANGED {
+                on_device_nodes_changed();
+            }
             0
         }
         WM_DESTROY => {
@@ -1717,50 +1762,172 @@ unsafe extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
+// ---------------- 命令行诊断 ----------------
+
+/// 单实例互斥体名字：托盘模式持有；命令行诊断用它检测托盘是否在跑
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\BatteryTraySingleInstance";
+
+/// stderr 是否可用：重定向到文件/管道或连着控制台时可以直接报错；否则弹一次提示框。
+fn stderr_attached() -> bool {
+    unsafe {
+        let h = GetStdHandle(STD_ERROR_HANDLE);
+        !h.is_null() && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN
+    }
+}
+
+fn cli_report(msg: &str) {
+    eprintln!("BatteryTray: {msg}");
+    if !stderr_attached() {
+        let text = wide(msg);
+        let title = wide("BatteryTray");
+        unsafe {
+            MessageBoxW(ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+        }
+    }
+}
+
+fn cli_fail(msg: &str, code: i32) -> ! {
+    cli_report(msg);
+    std::process::exit(code);
+}
+
+/// 命令行产物写盘：成功返回 0，失败报错并返回 1（以前是静默忽略、退出码 0）。
+fn write_cli_file(name: &str, body: &str) -> i32 {
+    match std::fs::write(name, body) {
+        Ok(()) => 0,
+        Err(e) => {
+            cli_report(&format!("无法写入 {name}（{e}）；请把 BatteryTray.exe 放到可写目录后再运行"));
+            1
+        }
+    }
+}
+
+/// 命名的内核对象是否存在：能打开说明存在；返回 ACCESS_DENIED 也说明存在
+/// （例如对方以更高权限运行），只有确实找不到才算不存在。
+fn named_mutex_exists(name: &str) -> bool {
+    unsafe {
+        let w = wide(name);
+        let h = OpenMutexW(SYNCHRONIZE, 0, w.as_ptr());
+        if !h.is_null() {
+            CloseHandle(h);
+            return true;
+        }
+        GetLastError() == ERROR_ACCESS_DENIED
+    }
+}
+
+/// 角色标记：区分占用单实例互斥体的是托盘还是诊断命令（只用于提示文案）
+const TRAY_ROLE_MUTEX: &str = "Local\\BatteryTrayTrayRunning";
+const DIAG_ROLE_MUTEX: &str = "Local\\BatteryTrayDiagRunning";
+
+/// 提示文案按请求方区分：CLI 被拒时引导去退出托盘/等诊断，托盘被拒时引导去退出/等占用者，
+/// 不把面向命令行的「再运行诊断命令」说给双击托盘的普通用户。
+fn occupant_message_from(requester_is_tray: bool, tray_present: bool, diag_present: bool) -> &'static str {
+    if requester_is_tray {
+        if tray_present {
+            "托盘程序已在运行，请勿重复启动"
+        } else if diag_present {
+            "另一个诊断命令正在运行，请等它结束后再启动托盘程序"
+        } else {
+            "BatteryTray 正在运行，请先退出后再启动托盘程序"
+        }
+    } else if tray_present {
+        "托盘程序正在运行，请先在托盘图标上右键「退出」，再运行诊断命令"
+    } else if diag_present {
+        "另一个诊断命令正在运行，请等它结束后再试"
+    } else {
+        "BatteryTray 正在运行，请先退出托盘程序（或等待另一个诊断命令结束）后再试"
+    }
+}
+
+/// 尝试占据单实例互斥体：托盘与诊断命令共用，谁先占谁持有，另一方被拒。
+/// 成功后创建角色标记供被拒方区分占用者；两个句柄都持有到进程结束，由系统回收。
+fn acquire_single_instance(requester_is_tray: bool, role_mutex: &str) -> Result<HANDLE, &'static str> {
+    unsafe {
+        let name = wide(SINGLE_INSTANCE_MUTEX);
+        SetLastError(0);
+        let h = CreateMutexW(ptr::null_mut(), 0, name.as_ptr());
+        let occupied = |_| {
+            occupant_message_from(
+                requester_is_tray,
+                named_mutex_exists(TRAY_ROLE_MUTEX),
+                named_mutex_exists(DIAG_ROLE_MUTEX),
+            )
+        };
+        if h.is_null() {
+            // 创建失败（权限/资源极少见）：保守当作已被占用，宁可拒绝也不并发访问设备
+            return Err(occupied(()));
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(h);
+            return Err(occupied(()));
+        }
+        // 角色标记只影响提示文案，创建失败不改变互斥结论
+        let role = wide(role_mutex);
+        let _role = CreateMutexW(ptr::null_mut(), 0, role.as_ptr());
+        Ok(h)
+    }
+}
+
+/// 诊断类命令行与托盘共用同一批 HID 设备：托盘在跑时两边同时发帧会抢应答，直接提示退出（退出码 2）。
+/// 不等待托盘退出：自动化场景里可能永远等不到，静默继续又会拿到串包结果。
+/// --rules / --bt 只做只读枚举、不发帧，不在此列。
+fn cli_diagnostic_requested(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--diag" | "--scan" | "--probe" | "--read" | "--feat" | "--sniff" | "--dump"
+                | "--kbcmd" | "--kbfeat" | "--kbraw" | "--fonttest"
+        )
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // 诊断类命令行运行期间也持有同一个单实例互斥体：托盘与诊断命令、诊断命令之间双向互斥
+    let _cli_guard = if cli_diagnostic_requested(&args) {
+        match acquire_single_instance(false, DIAG_ROLE_MUTEX) {
+            Ok(h) => Some(h),
+            Err(msg) => cli_fail(msg, 2),
+        }
+    } else {
+        None
+    };
     if args.iter().any(|a| a == "--diag") {
         // 与右键菜单「设置 → 设备检测」相同的日志，写到当前目录
         // 被动监听要在运行中提示用户操作设备；自动化跑用 --no-prompt 跳过弹窗。
         let prompt = !args.iter().any(|a| a == "--no-prompt");
-        let _ = std::fs::write("diag.txt", diag::log_text(prompt));
-        return;
+        std::process::exit(write_cli_file("diag.txt", &diag::log_text(prompt)));
     }
     if args.iter().any(|a| a == "--scan") {
         let report = profiles::scan_report(&hid::enumerate());
-        let _ = std::fs::write("scan.txt", &report);
-        let _ = std::fs::write(
+        let code = write_cli_file("scan.txt", &report);
+        let code = code.max(write_cli_file(
             "scan_bt.txt",
-            format!("{}\n\n{}\n", report, bt::report()),
-        );
-        return;
+            &format!("{}\n\n{}\n", report, bt::report()),
+        ));
+        std::process::exit(code);
     }
     if args.iter().any(|a| a == "--probe") {
         let devices = hid::enumerate();
-        let _ = std::fs::write("probe_raw.txt", profiles::probe_report(&devices));
-        return;
+        std::process::exit(write_cli_file("probe_raw.txt", &profiles::probe_report(&devices)));
     }
     if args.iter().any(|a| a == "--rules") {
-        let _ = std::fs::write("rules.txt", rules::report());
-        return;
+        std::process::exit(write_cli_file("rules.txt", &rules::report()));
     }
     if args.iter().any(|a| a == "--read") {
         let devices = hid::enumerate();
         let report = profiles::read_report(&devices);
-        let _ = std::fs::write("read.txt", &report);
-        return;
+        std::process::exit(write_cli_file("read.txt", &report));
     }
     if args.iter().any(|a| a == "--feat") {
-        let _ = std::fs::write("feat.txt", profiles::feat_report(&hid::enumerate()));
-        return;
+        std::process::exit(write_cli_file("feat.txt", &profiles::feat_report(&hid::enumerate())));
     }
     if args.iter().any(|a| a == "--sniff") {
-        let _ = std::fs::write("sniff.txt", profiles::sniff_report(&hid::enumerate(), 6));
-        return;
+        std::process::exit(write_cli_file("sniff.txt", &profiles::sniff_report(&hid::enumerate(), 6)));
     }
     if args.iter().any(|a| a == "--bt") {
-        let _ = std::fs::write("bt.txt", bt::report());
-        return;
+        std::process::exit(write_cli_file("bt.txt", &bt::report()));
     }
     if args.iter().any(|a| a == "--dump") {
         debug_dump();
@@ -1824,12 +1991,14 @@ fn main() {
         return;
     }
     unsafe {
-        // 单实例
-        let mtx_name = wide("Local\\BatteryTraySingleInstance");
-        let _mtx = CreateMutexW(ptr::null_mut(), 0, mtx_name.as_ptr());
-        if GetLastError() == 183 {
-            return;
-        }
+        // 单实例：与诊断命令共用互斥体，已有托盘或诊断命令在跑都提示后退出
+        let _mtx = match acquire_single_instance(true, TRAY_ROLE_MUTEX) {
+            Ok(h) => h,
+            Err(msg) => {
+                cli_report(msg);
+                return;
+            }
+        };
 
         // 首次运行写入开机自启项（仅托盘模式；CLI 诊断分支已在上面返回）
         ensure_first_run_autostart();
@@ -1882,6 +2051,8 @@ fn main() {
         *TX.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(tx);
         let hwnd_val = TRAY_HWND as usize;
         thread::spawn(move || loop {
+            // 先清合并标志再开始这一轮：读取期间新来的请求会重新置位并再排一轮
+            REFRESH_PENDING.store(false, Ordering::SeqCst);
             refresh_once();
             save_state();
             PostMessageW(hwnd_val as HWND, WM_REFRESHED, 0, 0);
@@ -2031,6 +2202,92 @@ mod tests {
 
         d.updated = 0;
         assert_eq!(line_text(&d), "G04  60%?  充电中?");
+    }
+
+    #[test]
+    fn backdrop_cache_is_reused_while_card_visible() {
+        // 卡片可见、几何未变：无论缓存多旧都复用，避免每次刷新重新抓屏闪烁
+        assert!(backdrop_reusable(true, true, 60_000));
+        // 卡片不可见：只有新鲜缓存才复用，超时后重抓
+        assert!(backdrop_reusable(true, false, 1199));
+        assert!(!backdrop_reusable(true, false, 1200));
+        // 几何变了必须重抓
+        assert!(!backdrop_reusable(false, true, 0));
+        assert!(!backdrop_reusable(false, false, 0));
+    }
+
+    #[test]
+    fn device_change_uses_leading_edge_debounce() {
+        assert!(device_change_allowed(10_000, 0));
+        assert!(device_change_allowed(10_300, 10_000));
+        assert!(!device_change_allowed(10_299, 10_000));
+        assert!(!device_change_allowed(10_001, 10_000));
+        // 计数回绕不会 panic：按「窗口未过」处理，最多再屏蔽 300ms
+        assert!(!device_change_allowed(5, 10_000));
+    }
+
+    #[test]
+    fn cli_diagnostic_commands_are_recognized() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(cli_diagnostic_requested(&v(&["BatteryTray.exe", "--diag"])));
+        assert!(cli_diagnostic_requested(&v(&["BatteryTray.exe", "--read"])));
+        assert!(cli_diagnostic_requested(&v(&["BatteryTray.exe", "--kbcmd", "0x05"])));
+        // 只读枚举命令和托盘模式不用抢设备帧
+        assert!(!cli_diagnostic_requested(&v(&["BatteryTray.exe", "--rules"])));
+        assert!(!cli_diagnostic_requested(&v(&["BatteryTray.exe", "--bt"])));
+        assert!(!cli_diagnostic_requested(&v(&["BatteryTray.exe", "--autostart"])));
+        assert!(!cli_diagnostic_requested(&v(&["BatteryTray.exe"])));
+    }
+
+    #[test]
+    fn occupant_messages_distinguish_tray_and_diag() {
+        // 请求方是诊断命令：引导退出托盘或等另一个诊断结束
+        assert!(occupant_message_from(false, true, false).contains("托盘程序正在运行"));
+        assert!(occupant_message_from(false, false, true).contains("另一个诊断命令正在运行"));
+        let unknown = occupant_message_from(false, false, false);
+        assert!(unknown.contains("托盘") && unknown.contains("诊断"));
+        // 两种标记都在时按托盘提示
+        assert!(occupant_message_from(false, true, true).contains("托盘程序正在运行"));
+        // 请求方是托盘：文案不应再说「运行诊断命令」
+        let tray_tray = occupant_message_from(true, true, false);
+        assert!(tray_tray.contains("托盘程序已在运行") && !tray_tray.contains("诊断"));
+        let tray_diag = occupant_message_from(true, false, true);
+        assert!(tray_diag.contains("诊断命令正在运行") && tray_diag.contains("托盘"));
+        assert!(!tray_diag.contains("再运行诊断命令"));
+        let tray_unknown = occupant_message_from(true, false, false);
+        assert!(tray_unknown.contains("托盘程序") && !tray_unknown.contains("再运行诊断命令"));
+    }
+
+    #[test]
+    fn failed_refresh_send_can_be_requested_again() {
+        let pending = AtomicBool::new(false);
+        // 发送失败（通道未就绪/断开）：标志必须复位，之后的刷新请求不能被合并逻辑吃掉
+        assert!(!queue_refresh(&pending, || false));
+        assert!(!pending.load(Ordering::SeqCst));
+        // 再请求一次会真正发送，并保持置位直到刷新线程消费
+        assert!(queue_refresh(&pending, || true));
+        assert!(pending.load(Ordering::SeqCst));
+        // 已有一个排队时，后续请求被合并，不再触发发送
+        let mut sent = false;
+        assert!(!queue_refresh(&pending, || {
+            sent = true;
+            true
+        }));
+        assert!(!sent);
+    }
+
+    #[test]
+    fn named_mutex_existence_check_works() {
+        let name = format!("Local\\BatteryTrayTest-{}", std::process::id());
+        assert!(!named_mutex_exists(&name));
+        unsafe {
+            let w = wide(&name);
+            let h = CreateMutexW(ptr::null_mut(), 0, w.as_ptr());
+            assert!(!h.is_null());
+            assert!(named_mutex_exists(&name));
+            CloseHandle(h);
+        }
+        assert!(!named_mutex_exists(&name));
     }
 
     #[test]

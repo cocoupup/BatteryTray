@@ -234,6 +234,11 @@ pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 pub const ERROR_IO_PENDING: i32 = 997;
 pub const WAIT_OBJECT_0: u32 = 0;
+pub const ERROR_ACCESS_DENIED: u32 = 5;
+pub const ERROR_ALREADY_EXISTS: u32 = 183;
+pub const SYNCHRONIZE: u32 = 0x0010_0000;
+pub const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+pub const FILE_TYPE_UNKNOWN: u32 = 0;
 
 // ---- 消息常量 ----
 pub const WM_DESTROY: u32 = 0x0002;
@@ -246,6 +251,8 @@ pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_DEVICECHANGE: u32 = 0x0219;
+/// WM_DEVICECHANGE 的 wParam：设备节点树变化（插拔外设）
+pub const DBT_DEVNODES_CHANGED: u32 = 0x0007;
 pub const WM_DISPLAYCHANGE: u32 = 0x007E;
 pub const WM_SETTINGCHANGE: u32 = 0x001A;
 pub const WM_NULL: u32 = 0x0000;
@@ -325,6 +332,9 @@ pub const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 extern "system" {
     pub fn GetModuleHandleW(name: *const u16) -> HMODULE;
     pub fn CreateMutexW(attr: *mut c_void, owner: i32, name: *const u16) -> HANDLE;
+    pub fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> HANDLE;
+    pub fn GetStdHandle(n: u32) -> HANDLE;
+    pub fn GetFileType(h: HANDLE) -> u32;
     pub fn GetLastError() -> u32;
     pub fn SetLastError(e: u32);
     pub fn CloseHandle(h: HANDLE) -> i32;
@@ -337,7 +347,6 @@ extern "system" {
     pub fn ReadFile(h: HANDLE, buf: *mut u8, n: u32, read: *mut u32, ov: *mut OVERLAPPED) -> i32;
     pub fn WriteFile(h: HANDLE, buf: *const u8, n: u32, written: *mut u32, ov: *mut OVERLAPPED) -> i32;
     pub fn GetOverlappedResult(h: HANDLE, ov: *mut OVERLAPPED, transferred: *mut u32, wait: i32) -> i32;
-    pub fn CancelIo(h: HANDLE) -> i32;
     pub fn CancelIoEx(h: HANDLE, ov: *mut OVERLAPPED) -> i32;
     pub fn ResetEvent(h: HANDLE) -> i32;
 }
