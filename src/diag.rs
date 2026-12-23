@@ -67,22 +67,21 @@ fn section(out: &mut String, title: &str, body: &str) {
 }
 
 /// 与 `--rules` 相同的内容，但不打印配置文件路径（路径里有用户名）。
-/// 顺带把「文件在、但解析失败」标出来：规则写错时 `--rules` 只会显示规则数 0。
-fn rules_text() -> String {
+/// 被忽略/被拒的规则连同原因一起列出，规则写错时不用猜为什么没生效。
+fn rules_text(devices: &[crate::hid::HidPath]) -> String {
     let mut s = String::new();
     s.push_str("声明式协议表（protocols.json）\n");
-    // dirs() 固定先 exe 同目录、后用户数据目录
-    for (place, p) in ["exe 同目录", "用户数据目录"].iter().zip(crate::rules::dirs()) {
+    for (place, p) in crate::rules::places() {
         s.push_str(&format!("{}  {}", place, rule_file_state(&p)));
     }
     let all = crate::rules::all();
     s.push_str(&format!("\n规则数：{}\n", all.len()));
     for r in all.iter() {
         s.push_str(&format!(
-            "- {}  槽位={}  {}:{}  page={:?}  {}  电量@{}{}\n",
+            "- {}  槽位={}  {:04X}:{}  page={:?}  {}  电量@{}{}\n",
             r.name,
             r.slot.cn(),
-            r.vid.map(|v| format!("{:04X}", v)).unwrap_or_else(|| "????".into()),
+            r.vid,
             r.pid.map(|v| format!("{:04X}", v)).unwrap_or_else(|| "????".into()),
             r.page,
             if r.verified { "已实测" } else { "未实测" },
@@ -91,7 +90,12 @@ fn rules_text() -> String {
         ));
     }
     if all.is_empty() {
-        s.push_str("\n没有规则。\n");
+        s.push_str("\n没有可用规则。\n");
+    }
+    let issues = crate::rules::issues_text(devices);
+    if !issues.is_empty() {
+        s.push_str("\n未生效的规则与原因：\n");
+        s.push_str(&issues);
     }
     s
 }
@@ -157,7 +161,7 @@ fn log_text_at(now: &SYSTEMTIME, prompt: bool) -> String {
     let sniff_used = (unsafe { GetTickCount64() } - ts) as f32 / 1000.0;
     section(&mut s, &format!("6. 被动监听（{sniff_used:.1} 秒）"), &sniff);
 
-    section(&mut s, "7. 自定义规则", &rules_text());
+    section(&mut s, "7. 自定义规则", &rules_text(&devices));
     section(&mut s, "8. 学习缓存 devices.txt", &cached_text("devices.txt"));
     section(&mut s, "9. 上次状态 last.txt", &cached_text("last.txt"));
 

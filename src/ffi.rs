@@ -233,6 +233,7 @@ pub const OPEN_EXISTING: u32 = 3;
 pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 pub const ERROR_IO_PENDING: i32 = 997;
+pub const WAIT_OBJECT_0: u32 = 0;
 
 // ---- 消息常量 ----
 pub const WM_DESTROY: u32 = 0x0002;
@@ -337,6 +338,8 @@ extern "system" {
     pub fn WriteFile(h: HANDLE, buf: *const u8, n: u32, written: *mut u32, ov: *mut OVERLAPPED) -> i32;
     pub fn GetOverlappedResult(h: HANDLE, ov: *mut OVERLAPPED, transferred: *mut u32, wait: i32) -> i32;
     pub fn CancelIo(h: HANDLE) -> i32;
+    pub fn CancelIoEx(h: HANDLE, ov: *mut OVERLAPPED) -> i32;
+    pub fn ResetEvent(h: HANDLE) -> i32;
 }
 
 #[link(name = "user32")]

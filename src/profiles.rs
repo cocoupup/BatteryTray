@@ -296,6 +296,8 @@ pub struct Binding {
     pub pid: u16,
     /// 协议内的子通道：HID++ 设备序号 / 荣源槽位 / 规则下标
     pub sub: u8,
+    /// 目标接口的 feature 报表长度（规则 Feature 模式回退长度不能超过它）
+    pub feat_len: u16,
 }
 
 // ---------------- 学习结果持久化 ----------------
@@ -597,7 +599,7 @@ pub fn read_ajazz(path: &[u16]) -> Option<(u8, bool)> {
     })
 }
 
-pub fn read(proto: Proto, path: &[u16], alt: Option<&[u16]>, slot: Slot, sub: u8) -> Option<(u8, bool)> {
+pub fn read(proto: Proto, path: &[u16], alt: Option<&[u16]>, slot: Slot, sub: u8, feat_len: u16) -> Option<(u8, bool)> {
     match proto {
         Proto::Compx => read_compx(path),
         Proto::Telink => read_telink(path),
@@ -614,7 +616,7 @@ pub fn read(proto: Proto, path: &[u16], alt: Option<&[u16]>, slot: Slot, sub: u8
         Proto::Yjx => read_yjx(path),
         Proto::Razer => read_razer(path),
         Proto::Hidpp => read_hidpp(path, alt, sub),
-        Proto::Rule => rules::read_by_index(sub as usize, path),
+        Proto::Rule => rules::read_by_index(sub as usize, path, feat_len),
         Proto::Unknown => None,
     }
 }
@@ -1229,6 +1231,7 @@ fn make_binding(d: &HidPath, slot: Slot, proto: Proto, name: &str, sub: u8) -> B
         vid: d.vid,
         pid: d.pid,
         sub,
+        feat_len: d.feat_len,
     }
 }
 
@@ -1401,6 +1404,7 @@ pub fn resolve(devices: &[HidPath]) -> (Option<Binding>, Option<Binding>) {
                     vid: d.vid,
                     pid: d.pid,
                     sub: f.index,
+                    feat_len: 0,
                 };
                 if place(&mut kb, &mut ms, b) {
                     if let Some(dd) = short.or(long) {
@@ -1553,6 +1557,7 @@ pub fn resolve(devices: &[HidPath]) -> (Option<Binding>, Option<Binding>) {
                 vid,
                 pid,
                 sub: 0,
+                feat_len: 0,
             });
         }
     }
@@ -1567,6 +1572,7 @@ pub fn resolve(devices: &[HidPath]) -> (Option<Binding>, Option<Binding>) {
                 vid,
                 pid,
                 sub: 0,
+                feat_len: 0,
             });
         }
     }
@@ -1622,6 +1628,10 @@ pub fn scan_report(devices: &[HidPath]) -> String {
         "\n声明式规则 {} 条（`--rules` 查看，放 protocols.json 即可加型号）\n",
         crate::rules::all().len()
     ));
+    let rule_issues = crate::rules::issues_text(devices);
+    if !rule_issues.is_empty() {
+        s.push_str(&format!("未生效的规则 {} 条：\n{}", rule_issues.lines().count(), rule_issues));
+    }
     s
 }
 
@@ -1893,7 +1903,7 @@ pub fn read_report(devices: &[HidPath]) -> String {
         }
         let _ = take_raw();
         let t0 = unsafe { crate::ffi::GetTickCount64() };
-        let r = read(b.proto, &b.path, b.alt.as_deref(), b.slot, b.sub);
+        let r = read(b.proto, &b.path, b.alt.as_deref(), b.slot, b.sub, b.feat_len);
         let used = unsafe { crate::ffi::GetTickCount64() } - t0;
         let raw = take_raw();
         match r {

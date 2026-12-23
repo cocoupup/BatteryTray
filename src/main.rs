@@ -247,8 +247,8 @@ fn refresh_once() {
     let (kb_b, ms_b) = profiles::resolve(&devices);
     let now = now_ms();
 
-    let mut kb_res = kb_b.as_ref().and_then(|b| profiles::read(b.proto, &b.path, b.alt.as_deref(), b.slot, b.sub));
-    let mut ms_res = ms_b.as_ref().and_then(|b| profiles::read(b.proto, &b.path, b.alt.as_deref(), b.slot, b.sub));
+    let mut kb_res = kb_b.as_ref().and_then(|b| profiles::read(b.proto, &b.path, b.alt.as_deref(), b.slot, b.sub, b.feat_len));
+    let mut ms_res = ms_b.as_ref().and_then(|b| profiles::read(b.proto, &b.path, b.alt.as_deref(), b.slot, b.sub, b.feat_len));
     let mut kb_bt = false;
     let mut ms_bt = false;
 
@@ -1341,6 +1341,55 @@ fn set_autostart(on: bool) {
         }
         RegCloseKey(key);
     }
+    // 用户显式开/关过就视为已完成首次初始化：之后手动删掉 Run 项也不会被首次逻辑写回。
+    // 开启失败（Run 值没写进）时不写标记，下次启动还能重试。
+    if !on || run_value_exists() {
+        mark_autostart_initialized();
+    }
+}
+
+/// 首次自启只做一次的标记文件。只看注册表分不清「从没设过」和「用户手动删了」，
+/// 用 `%LOCALAPPDATA%\BatteryTray\autostart-init.txt` 记住已经处理过。
+fn autostart_marker_path() -> std::path::PathBuf {
+    diag::app_dir().join("autostart-init.txt")
+}
+
+fn mark_autostart_initialized() {
+    let marker = autostart_marker_path();
+    if let Some(dir) = marker.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&marker, "1\n");
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FirstRunAutostart {
+    /// 已处理过（或用户已手动改过）：什么都不做
+    Skip,
+    /// Run 值已在：不覆盖，只补标记
+    MarkDone,
+    /// 真正首次：写入 Run 值
+    Create,
+}
+
+fn first_run_autostart_plan(marker_exists: bool, run_exists: bool) -> FirstRunAutostart {
+    if marker_exists {
+        FirstRunAutostart::Skip
+    } else if run_exists {
+        FirstRunAutostart::MarkDone
+    } else {
+        FirstRunAutostart::Create
+    }
+}
+
+/// 首次运行按 README / 使用说明的承诺写入开机自启项：只写 HKCU 的 Run 值（走 `set_autostart`），
+/// 失败静默、不阻塞托盘启动；已有值不覆盖，用户删掉后也不会再写回。
+fn ensure_first_run_autostart() {
+    match first_run_autostart_plan(autostart_marker_path().exists(), run_value_exists()) {
+        FirstRunAutostart::Skip => {}
+        FirstRunAutostart::MarkDone => mark_autostart_initialized(),
+        FirstRunAutostart::Create => set_autostart(true),
+    }
 }
 
 // ---------------- 菜单 ----------------
@@ -1782,6 +1831,9 @@ fn main() {
             return;
         }
 
+        // 首次运行写入开机自启项（仅托盘模式；CLI 诊断分支已在上面返回）
+        ensure_first_run_autostart();
+
         DPI = GetDpiForSystem() as f32 / 96.0;
 
         let inst = GetModuleHandleW(ptr::null());
@@ -1872,6 +1924,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_run_autostart_runs_only_once() {
+        use FirstRunAutostart::*;
+        // 有标记：用户手动删了 Run 项也不写回
+        assert_eq!(first_run_autostart_plan(true, false), Skip);
+        assert_eq!(first_run_autostart_plan(true, true), Skip);
+        // 没标记但 Run 值已在：不覆盖，只补标记
+        assert_eq!(first_run_autostart_plan(false, true), MarkDone);
+        // 真正首次：写入
+        assert_eq!(first_run_autostart_plan(false, false), Create);
+    }
 
     #[test]
     fn startup_approved_low_bit_means_disabled() {

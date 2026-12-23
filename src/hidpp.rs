@@ -117,26 +117,16 @@ impl Hidpp {
     /// 特性索引在每个设备上是固定的，缓存起来：设备休眠时每条请求都要等到超时，
     /// 不缓存的话每次刷新会白发 3 条。
     fn feature_index(&self, idx: u8, feature: u16) -> Option<u8> {
-        let key = self.long.clone().or_else(|| self.short.clone());
-        if let Some(k) = &key {
-            let hit = feat_cache()
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|(p, f, _)| p == k && *f == feature)
-                .map(|(_, _, v)| *v);
-            if let Some(v) = hit {
+        let key = self.long.as_deref().or(self.short.as_deref());
+        if let Some(k) = key {
+            if let Some(v) = feat_get(k, idx, feature) {
                 return Some(v);
             }
         }
         let p = self.call(idx, 0x00, 0, &[(feature >> 8) as u8, feature as u8])?;
         let v = p.first().copied().filter(|x| *x != 0)?;
         if let Some(k) = key {
-            let mut c = feat_cache().lock().unwrap();
-            if c.len() > 64 {
-                c.clear();
-            }
-            c.push((k, feature, v));
+            feat_put(k, idx, feature, v);
         }
         Some(v)
     }
@@ -297,12 +287,30 @@ fn product_guess(name: &str, dongle: bool) -> Option<Slot> {
 /// 每轮都要 ping 6 个序号（睡着的最坏 400ms × 6），把刷新拖到两三秒。
 type CacheEntry = ((u16, u16), u64, Vec<Found>);
 
-/// 特性索引缓存：(短包或长包路径, 特性号, 索引)
-type FeatEntry = (Vec<u16>, u16, u8);
+/// 特性索引缓存：(短包或长包路径, 设备序号, 特性号, 索引)。
+/// 键必须带序号：同一接收器下键盘和鼠标共用路径，特性索引却各自独立。
+type FeatEntry = (Vec<u16>, u8, u16, u8);
 
 fn feat_cache() -> &'static std::sync::Mutex<Vec<FeatEntry>> {
     static C: std::sync::OnceLock<std::sync::Mutex<Vec<FeatEntry>>> = std::sync::OnceLock::new();
     C.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn feat_get(path: &[u16], idx: u8, feature: u16) -> Option<u8> {
+    feat_cache()
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(p, i, f, _)| p == path && *i == idx && *f == feature)
+        .map(|(_, _, _, v)| *v)
+}
+
+fn feat_put(path: &[u16], idx: u8, feature: u16, v: u8) {
+    let mut c = feat_cache().lock().unwrap();
+    if c.len() > 64 {
+        c.clear();
+    }
+    c.push((path.to_vec(), idx, feature, v));
 }
 
 fn cache() -> &'static std::sync::Mutex<Vec<CacheEntry>> {
@@ -430,5 +438,19 @@ mod tests {
         assert_eq!(lithium_percent(4200), 100);
         assert_eq!(lithium_percent(3922), 70);
         assert_eq!(lithium_percent(3400), 0);
+    }
+
+    #[test]
+    fn feature_cache_is_keyed_by_path_index_and_feature() {
+        // 同一接收器路径下不同序号的同一特性号不能串用
+        let path = vec![0xAB01u16, 0xCD02];
+        feat_put(&path, 1, 0x1004, 0x20);
+        feat_put(&path, 2, 0x1004, 0x21);
+        assert_eq!(feat_get(&path, 1, 0x1004), Some(0x20));
+        assert_eq!(feat_get(&path, 2, 0x1004), Some(0x21));
+        assert_eq!(feat_get(&path, 3, 0x1004), None);
+        assert_eq!(feat_get(&path, 1, 0x1000), None);
+        let other = vec![0xAB01u16, 0xCD03];
+        assert_eq!(feat_get(&other, 1, 0x1004), None);
     }
 }

@@ -147,114 +147,179 @@ pub fn enumerate() -> Vec<HidPath> {
     out
 }
 
-/// 发送一帧命令并等待符合预期的应答。
-/// 键盘休眠时首帧常被丢弃，因此在 deadline_ms 窗口内周期性重发。
-pub fn exchange(path: &[u16], frame: &[u8], accept: &dyn Fn(&[u8]) -> bool, deadline_ms: u32) -> Option<Vec<u8>> {
-    unsafe {
-        let h = open_path(path, GENERIC_READ | GENERIC_WRITE, FILE_FLAG_OVERLAPPED);
+// ---------------- 重叠 I/O 事务 ----------------
+
+/// 一次打开句柄 + 配套事件。`read` / `write` 都在返回前把本次 OVERLAPPED 收尾
+/// （正常完成，或取消并等到内核确认完成），所以 Drop 关句柄时不会有未完成的 I/O。
+struct Io {
+    h: HANDLE,
+    ev: HANDLE,
+}
+
+impl Io {
+    fn open(path: &[u16], access: u32) -> Option<Io> {
+        let h = open_path(path, access, FILE_FLAG_OVERLAPPED);
         if h == INVALID_HANDLE_VALUE {
             return None;
         }
-        let ev = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
-        let mut rx = vec![0u8; 256];
-        let start = GetTickCount64();
-        let mut result = None;
-
-        loop {
-            let mut ro: OVERLAPPED = std::mem::zeroed();
-            ro.hEvent = ev;
-            let rb = ReadFile(h, rx.as_mut_ptr(), rx.len() as u32, ptr::null_mut(), &mut ro);
-
-            let mut wo: OVERLAPPED = std::mem::zeroed();
-            let wev = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
-            wo.hEvent = wev;
-            WriteFile(h, frame.as_ptr(), frame.len() as u32, ptr::null_mut(), &mut wo);
-            WaitForSingleObject(wev, 300);
-            CloseHandle(wev);
-
-            let elapsed = (GetTickCount64() - start) as u32;
-            if elapsed >= deadline_ms {
-                CancelIo(h);
-                break;
-            }
-            let budget = (deadline_ms - elapsed).min(1400);
-            let w = if rb != 0 { 0 } else { WaitForSingleObject(ev, budget) };
-
-            let mut got = 0u32;
-            let mut done = false;
-            if w == 0 {
-                GetOverlappedResult(h, &mut ro, &mut got, 0);
-            } else {
-                CancelIo(h);
-                GetOverlappedResult(h, &mut ro, &mut got, 1);
-            }
-            if got > 0 {
-                let slice = &rx[..got as usize];
-                if accept(slice) {
-                    result = Some(slice.to_vec());
-                    done = true;
-                }
-            }
-            if done {
-                break;
-            }
-            Sleep(380);
+        let ev = unsafe { CreateEventW(ptr::null_mut(), 1, 0, ptr::null()) };
+        if ev.is_null() {
+            unsafe { CloseHandle(h) };
+            return None;
         }
-        CloseHandle(ev);
-        CloseHandle(h);
-        result
+        Some(Io { h, ev })
+    }
+
+    /// 放弃本次操作：只取消本线程、本 OVERLAPPED 的 I/O，并等到它真正完成。
+    /// 不等的话 OVERLAPPED 离开作用域后内核仍可能回写。
+    unsafe fn abandon(&self, ov: *mut OVERLAPPED, got: &mut u32) {
+        CancelIoEx(self.h, ov);
+        GetOverlappedResult(self.h, ov, got, 1);
+    }
+
+    fn write(&self, buf: &[u8], wait_ms: u32) -> bool {
+        unsafe {
+            let mut ov: OVERLAPPED = std::mem::zeroed();
+            ResetEvent(self.ev);
+            ov.hEvent = self.ev;
+            let started = WriteFile(self.h, buf.as_ptr(), buf.len() as u32, ptr::null_mut(), &mut ov);
+            let mut wrote = 0u32;
+            if started != 0 {
+                return GetOverlappedResult(self.h, &mut ov, &mut wrote, 0) != 0
+                    && wrote as usize == buf.len();
+            }
+            if GetLastError() != ERROR_IO_PENDING as u32 {
+                return false;
+            }
+            if WaitForSingleObject(self.ev, wait_ms) == WAIT_OBJECT_0
+                && GetOverlappedResult(self.h, &mut ov, &mut wrote, 0) != 0
+            {
+                return wrote as usize == buf.len();
+            }
+            self.abandon(&mut ov, &mut wrote);
+            false
+        }
+    }
+
+    /// 读一条 input report：Some(n) 成功；None 表示超时、出错或本次读未完成（均已收尾）。
+    fn read(&self, buf: &mut [u8], wait_ms: u32) -> Option<usize> {
+        unsafe {
+            let mut ov: OVERLAPPED = std::mem::zeroed();
+            ResetEvent(self.ev);
+            ov.hEvent = self.ev;
+            let started = ReadFile(self.h, buf.as_mut_ptr(), buf.len() as u32, ptr::null_mut(), &mut ov);
+            let mut got = 0u32;
+            if started != 0 {
+                if GetOverlappedResult(self.h, &mut ov, &mut got, 0) == 0 {
+                    return None;
+                }
+                return Some((got as usize).min(buf.len()));
+            }
+            if GetLastError() != ERROR_IO_PENDING as u32 {
+                return None;
+            }
+            if WaitForSingleObject(self.ev, wait_ms) == WAIT_OBJECT_0 {
+                if GetOverlappedResult(self.h, &mut ov, &mut got, 0) != 0 {
+                    return Some((got as usize).min(buf.len()));
+                }
+                // 事件有信号但本次读没有成功拿到结果（被取消/出错）：不能直接重发，先收尾
+            }
+            self.abandon(&mut ov, &mut got);
+            None
+        }
+    }
+}
+
+impl Drop for Io {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.ev);
+            CloseHandle(self.h);
+        }
+    }
+}
+
+/// 发送一帧命令并等待符合预期的应答。
+/// 键盘休眠时首帧常被丢弃，因此在 deadline_ms 窗口内周期性重发。
+pub fn exchange(path: &[u16], frame: &[u8], accept: &dyn Fn(&[u8]) -> bool, deadline_ms: u32) -> Option<Vec<u8>> {
+    let io = Io::open(path, GENERIC_READ | GENERIC_WRITE)?;
+    let mut rx = vec![0u8; 256];
+    let start = unsafe { GetTickCount64() };
+    let elapsed = || (unsafe { GetTickCount64() } - start) as u32;
+    loop {
+        if elapsed() >= deadline_ms {
+            return None;
+        }
+        io.write(frame, 300);
+        let left = deadline_ms.saturating_sub(elapsed());
+        if left == 0 {
+            return None;
+        }
+        let until = unsafe { GetTickCount64() } + left.min(1400) as u64;
+        loop {
+            let now = unsafe { GetTickCount64() };
+            if now >= until {
+                break;
+            }
+            let wait = (until - now).min(u32::MAX as u64) as u32;
+            match io.read(&mut rx, wait.max(1)) {
+                Some(n) if n > 0 => {
+                    let slice = &rx[..n];
+                    if accept(slice) {
+                        return Some(slice.to_vec());
+                    }
+                }
+                _ => break,
+            }
+        }
+        if elapsed() >= deadline_ms {
+            return None;
+        }
+        unsafe { Sleep(380) };
     }
 }
 
 /// 逐步诊断一次 0x13/0x4A 事务，结果写入 trace.txt。
 pub fn diagnose(path: &[u16]) {
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open("trace.txt").unwrap();
-    unsafe {
-        let h = open_path(path, GENERIC_READ | GENERIC_WRITE, FILE_FLAG_OVERLAPPED);
-        writeln!(f, "diag: handle={:?} err={}", h, GetLastError()).ok();
-        if h == INVALID_HANDLE_VALUE {
-            return;
+    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("trace.txt") else {
+        return;
+    };
+    let Some(io) = Io::open(path, GENERIC_READ | GENERIC_WRITE) else {
+        writeln!(f, "diag: open failed err={}", unsafe { GetLastError() }).ok();
+        return;
+    };
+    writeln!(f, "diag: handle={:?}", io.h).ok();
+    let mut rx = vec![0u8; 256];
+    for round in 0..3 {
+        let mut f20 = [0u8; 20];
+        f20[0] = 0x13;
+        f20[1] = 0x4A;
+        let mut sum: u32 = 0;
+        for b in f20.iter().take(19) {
+            sum += *b as u32;
         }
-        let ev = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
-        let mut rx = vec![0u8; 256];
-        for round in 0..3 {
-            let mut ro: OVERLAPPED = std::mem::zeroed();
-            ro.hEvent = ev;
-            let rr = ReadFile(h, rx.as_mut_ptr(), rx.len() as u32, ptr::null_mut(), &mut ro);
-            writeln!(f, "diag{round}: readfile={} err={}", rr, GetLastError()).ok();
-
-            let mut f20 = [0u8; 20];
-            f20[0] = 0x13;
-            f20[1] = 0x4A;
-            let mut sum: u32 = 0;
-            for b in f20.iter().take(19) {
-                sum += *b as u32;
-            }
-            f20[19] = 0x55u32.wrapping_sub(sum & 0xFF) as u8;
-            let mut wo: OVERLAPPED = std::mem::zeroed();
-            let wev = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
-            wo.hEvent = wev;
-            let wr = WriteFile(h, f20.as_ptr(), 20, ptr::null_mut(), &mut wo);
-            writeln!(f, "diag{round}: writefile={} err={} wev={}", wr, GetLastError(), WaitForSingleObject(wev, 500)).ok();
-            CloseHandle(wev);
-
-            let w1 = WaitForSingleObject(ev, 900);
-            let mut got = 0u32;
-            let ok = GetOverlappedResult(h, &mut ro, &mut got, 0);
-            writeln!(f, "diag{round}: wait={} getov={} got={} first={:02X?}", w1, ok, got, &rx[..got.min(8) as usize]).ok();
-            if got > 0 {
+        f20[19] = 0x55u32.wrapping_sub(sum & 0xFF) as u8;
+        let wr = io.write(&f20, 500);
+        writeln!(f, "diag{round}: writefile={} err={}", wr, unsafe { GetLastError() }).ok();
+        match io.read(&mut rx, 900) {
+            Some(n) if n > 0 => {
+                writeln!(f, "diag{round}: got={} first={:02X?}", n, &rx[..n.min(8)]).ok();
                 break;
             }
-            CancelIo(h);
+            _ => {
+                writeln!(f, "diag{round}: timeout err={}", unsafe { GetLastError() }).ok();
+            }
         }
-        CloseHandle(ev);
-        CloseHandle(h);
     }
 }
 
 /// 读取一次 feature report（只读，不会改动设备状态）。
 pub fn get_feature(path: &[u16], id: u8, len: usize) -> Option<Vec<u8>> {
+    // 长度即 HID 报表上限：0 会让 buf[0] 越界，超过 512 不是合法报表
+    if len == 0 || len > 512 {
+        return None;
+    }
     unsafe {
         let h = open_path(path, GENERIC_READ, 0);
         if h == INVALID_HANDLE_VALUE {
@@ -299,59 +364,29 @@ pub fn exchange1(
     accept: &dyn Fn(&[u8]) -> bool,
     deadline_ms: u32,
 ) -> Option<Vec<u8>> {
-    unsafe {
-        let h = open_path(path, GENERIC_READ | GENERIC_WRITE, FILE_FLAG_OVERLAPPED);
-        if h == INVALID_HANDLE_VALUE {
+    let io = Io::open(path, GENERIC_READ | GENERIC_WRITE)?;
+    // 异步句柄上 WriteFile 返回 0 只表示「已排队」（ERROR_IO_PENDING=997），不是失败，
+    // 由 Io::write 负责等完成并区分真正失败。
+    if !io.write(frame, 300) {
+        return None;
+    }
+    let mut rx = vec![0u8; 256];
+    let start = unsafe { GetTickCount64() };
+    loop {
+        let elapsed = (unsafe { GetTickCount64() } - start) as u32;
+        if elapsed >= deadline_ms {
             return None;
         }
-        let ev = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
-        let mut rx = vec![0u8; 256];
-        let mut result = None;
-
-        let mut wo: OVERLAPPED = std::mem::zeroed();
-        let wev = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
-        wo.hEvent = wev;
-        // 异步句柄上 WriteFile 返回 0 只表示「已排队」（ERROR_IO_PENDING=997），不是失败：
-        // 必须等事件再取 GetOverlappedResult，否则每次都会在 0ms 直接放弃。
-        WriteFile(h, frame.as_ptr(), frame.len() as u32, ptr::null_mut(), &mut wo);
-        WaitForSingleObject(wev, 300);
-        let mut wrote = 0u32;
-        let write_ok = GetOverlappedResult(h, &mut wo, &mut wrote, 0) != 0;
-        CloseHandle(wev);
-
-        let start = GetTickCount64();
-        if write_ok {
-            loop {
-                let elapsed = (GetTickCount64() - start) as u32;
-                if elapsed >= deadline_ms {
-                    break;
-                }
-                let mut ro: OVERLAPPED = std::mem::zeroed();
-                ro.hEvent = ev;
-                let rb = ReadFile(h, rx.as_mut_ptr(), rx.len() as u32, ptr::null_mut(), &mut ro);
-                let budget = deadline_ms - elapsed;
-                let w = if rb != 0 { 0 } else { WaitForSingleObject(ev, budget) };
-                let mut got = 0u32;
-                if w == 0 {
-                    GetOverlappedResult(h, &mut ro, &mut got, 0);
-                } else {
-                    CancelIo(h);
-                    GetOverlappedResult(h, &mut ro, &mut got, 1);
-                }
-                if got > 0 {
-                    let slice = &rx[..got as usize];
-                    if accept(slice) {
-                        result = Some(slice.to_vec());
-                        break;
-                    }
-                } else if w != 0 {
-                    break;
+        // 不匹配的回包丢弃后继续在同一截止时间内等下一条；读超时/失败直接结束
+        match io.read(&mut rx, deadline_ms - elapsed) {
+            Some(n) if n > 0 => {
+                let slice = &rx[..n];
+                if accept(slice) {
+                    return Some(slice.to_vec());
                 }
             }
+            _ => return None,
         }
-        CloseHandle(ev);
-        CloseHandle(h);
-        result
     }
 }
 
@@ -359,36 +394,27 @@ pub fn exchange1(
 /// 用于寻找「电量就在数据包里」的型号——动一下鼠标/敲一下键盘，包里字段会变。
 pub fn sniff(path: &[u16], seconds: u32) -> Vec<(u32, Vec<u8>)> {
     let mut out = Vec::new();
-    unsafe {
-        let h = open_path(path, GENERIC_READ, FILE_FLAG_OVERLAPPED);
-        if h == INVALID_HANDLE_VALUE {
-            return out;
+    let Some(io) = Io::open(path, GENERIC_READ) else {
+        return out;
+    };
+    let mut rx = vec![0u8; 512];
+    let start = unsafe { GetTickCount64() };
+    let until = start + seconds as u64 * 1000;
+    loop {
+        let now = unsafe { GetTickCount64() };
+        if now >= until {
+            break;
         }
-        let ev = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
-        let mut rx = vec![0u8; 512];
-        let start = GetTickCount64();
-        while (GetTickCount64() - start) < seconds as u64 * 1000 {
-            let mut ro: OVERLAPPED = std::mem::zeroed();
-            ro.hEvent = ev;
-            let rb = ReadFile(h, rx.as_mut_ptr(), rx.len() as u32, ptr::null_mut(), &mut ro);
-            let w = if rb != 0 { 0 } else { WaitForSingleObject(ev, 900) };
-            let mut got = 0u32;
-            if w == 0 {
-                GetOverlappedResult(h, &mut ro, &mut got, 0);
-            } else {
-                CancelIo(h);
-                GetOverlappedResult(h, &mut ro, &mut got, 1);
-            }
-            if got > 0 {
-                let t = (GetTickCount64() - start) as u32;
-                out.push((t, rx[..got as usize].to_vec()));
+        let wait = ((until - now).min(900)) as u32;
+        if let Some(n) = io.read(&mut rx, wait.max(1)) {
+            if n > 0 {
+                let t = (unsafe { GetTickCount64() } - start) as u32;
+                out.push((t, rx[..n].to_vec()));
                 if out.len() >= 40 {
                     break;
                 }
             }
         }
-        CloseHandle(ev);
-        CloseHandle(h);
     }
     out
 }
@@ -408,4 +434,17 @@ pub fn scan_features(path: &[u16], len: usize) -> Vec<(u8, Vec<u8>)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_feature_rejects_invalid_length_before_opening() {
+        // 不应触碰句柄或设备：长度非法在 open_path 之前就返回
+        assert!(get_feature(&[0u16], 0, 0).is_none());
+        assert!(get_feature(&[0u16], 0, 513).is_none());
+        assert!(get_feature(&[0u16], 0, usize::MAX).is_none());
+    }
 }

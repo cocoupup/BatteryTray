@@ -33,7 +33,7 @@ Windows 自带的电池图标只管笔记本，无线键盘和鼠标还剩多少
 2. 双击运行，托盘出现双电池图标
 3. 鼠标移上去看电量
 
-免安装、免解压，只有一个 exe。首次运行会写入开机自启项，可在右键菜单里关掉。
+免安装、免解压，只有一个 exe。首次运行会写入开机自启项，可在右键菜单里关掉；移动 exe 后请在菜单里重设开机自启。
 
 ## 使用
 
@@ -187,16 +187,18 @@ cargo build --release
 
 | 字段 | 含义 |
 | --- | --- |
-| `vid` / `pid` | 十六进制；`pid` 省略 = 同 VID 全认 |
-| `usage_page` | `--scan` 里看到的 page；省略 = 该型号所有接口都试 |
+| `vid` / `pid` | `vid` 必填（十六进制）；`pid` 省略 = 同 VID 全认 |
+| `usage_page` | `--scan` 里看到的 page；省略 = 该型号的厂商私有接口都试 |
 | `mode` | `output`（写 Output Report 等 Input 回复）/ `feature`（SetFeature 后 GetFeature） |
-| `report_length` | 请求补齐长度；省略 = 20（output）/ 65（feature） |
+| `report_length` | 请求补齐长度，1..=512 的整数（feature 至少 2）；省略 = 20（output）/ 65（feature），且 `request` 不能比它长 |
 | `request` | 请求报文，十六进制、空格分隔，第 0 字节是 Report ID |
 | `expect` | 回复过滤 `{下标: 期望值}`，只认符合的那条（防止收到厂商软件的包） |
 | `level_offset` | 电量字节下标，从 0 算起（0 是 Report ID；该接口的 Report ID 为 0 时没有 ID 字节，0 就是第一个数据字节） |
 | `scale` / `level_max` | 电量 = 字节 × scale；超过 level_max 视为无效 |
 | `charging_offset` / `charging_mask` | 充电位字节与位掩码 |
 | `verified` | 是否实机验证过，只影响名单标注 |
+
+生效条件：规则只对 `vid` 相同、且属于厂商私有接口（`usage_page >= 0xFF00` 或接口带 feature 通道）的设备生效；`output` 模式要求接口有输出报表、`feature` 模式要求有 feature 通道，请求帧长都不能超过对应报表长度。缺 `vid`、`report_length` 越界或接口不满足的规则不会加载/不会生效，`--rules` 和诊断日志会逐条列出原因。
 
 改完 `BatteryTray.exe --rules` 确认被读到，再 `--read` 看读数。
 
