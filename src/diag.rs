@@ -12,6 +12,28 @@ pub(crate) fn app_dir() -> PathBuf {
     PathBuf::from(base).join("BatteryTray")
 }
 
+/// 开发调试产物（trace.txt / probe_debug.txt）的落盘位置：统一收拢到用户数据目录，
+/// 不再写到进程当前目录，避免用户跟着文档在不同目录里找文件、也避免敏感文件散落。
+#[cfg(debug_assertions)]
+pub(crate) fn debug_file(name: &str) -> PathBuf {
+    let dir = app_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(name)
+}
+
+/// 原子写：先写同目录临时文件再重命名覆盖，断电或崩溃不会留下半截的缓存文件。
+pub(crate) fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, data)?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
 fn local_time() -> SYSTEMTIME {
     let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
     unsafe { GetLocalTime(&mut st) };
@@ -219,6 +241,20 @@ mod tests {
 
     fn st(y: u16, mo: u16, d: u16, h: u16, mi: u16, s: u16) -> SYSTEMTIME {
         SYSTEMTIME { wYear: y, wMonth: mo, wDayOfWeek: 0, wDay: d, wHour: h, wMinute: mi, wSecond: s, wMilliseconds: 0 }
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_file() {
+        let dir = std::env::temp_dir().join(format!("bt-atomic-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("state.txt");
+        write_atomic(&path, b"first").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        write_atomic(&path, b"second\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second\n");
+        // 临时文件不残留
+        assert!(!dir.join("state.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -236,6 +236,7 @@ pub const ERROR_IO_PENDING: i32 = 997;
 pub const WAIT_OBJECT_0: u32 = 0;
 pub const ERROR_ACCESS_DENIED: u32 = 5;
 pub const ERROR_ALREADY_EXISTS: u32 = 183;
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 pub const SYNCHRONIZE: u32 = 0x0010_0000;
 pub const STD_ERROR_HANDLE: u32 = -12i32 as u32;
 pub const FILE_TYPE_UNKNOWN: u32 = 0;

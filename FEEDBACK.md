@@ -61,7 +61,17 @@
 
 ## 四、隐私
 
-- 这三个文件包含设备产品名、VID:PID、HID 接口描述和原始报文，**不包含**文件路径、用户名、GitHub 账号。
+可能被上传的诊断产物（全部为纯文本，除非另有说明）：
+
+- 一键入口：`diag.txt`（命令行 `--diag`）或 `%LOCALAPPDATA%\BatteryTray\diag-<时间戳>.txt`（菜单「设置 → 设备检测」）
+- 分项命令：`scan_bt.txt` / `scan.txt`（`--scan`）、`read.txt`（`--read`）、`probe_raw.txt`（`--probe`）、`feat.txt`（`--feat`）、`sniff.txt`（`--sniff`）、`bt.txt`（`--bt`）、`rules.txt`（`--rules`）
+- 仅开发者 debug 构建（`cargo run -- ...`）才会生成、发布版没有对应入口的文件：`kbraw.txt`、`kbcmd.txt`、`kbfeat.txt`、`trace.txt`、`probe_debug.txt` 以及 `card_debug.bmp` / `card_1x.bmp` / `icon_debug.bmp` / `font_*.bmp` 调试图
+
+隐私承诺：
+
+- 发布版能生成的诊断产物只包含设备产品名、VID:PID、HID 接口描述、设备枚举与原始报文、规则内容，以及本地缓存（`devices.txt` 只有 `VID:PID|槽位|协议|子通道`，`last.txt` 只有电量/充电/时间戳）；**不包含**本机文件路径、用户名、GitHub 账号。`--rules` 只显示「exe 同目录 / 用户数据目录」位置标签，不显示完整路径；诊断日志同样不显示路径。
+- 仅开发者 debug 构建才会生成的 `probe_debug.txt` 会列出 HID 设备接口路径（形如 `\\?\hid#vid_...`，系统设备路径，不含用户名），这属于开发调试产物，不要随反馈上传。
+- `--feat` / 诊断日志的 feature 扫描只探测厂商私有页接口（`usage_page >= 0xFF00`），并跳过音频 / 摄像头 / 触摸等无关外设，不会读取标准 HID 页外设的 feature 数据。
 - 蓝牙报告里会出现蓝牙设备名称，公开前先看一眼。
 - 截图里如果有桌面文件名，先打码。
 - 匿名提交的内容如果要转到 GitHub issue，我会先征得你同意再公开设备名和报文。

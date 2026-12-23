@@ -373,20 +373,22 @@ pub fn parse_id(s: &str) -> Option<(u16, u16)> {
     Some((vid, pid))
 }
 
+/// 学习结果落盘：整份重写成临时文件再原子替换，避免追加写到一半留下残缺缓存。
 fn learn(d: &HidPath, slot: Slot, proto: Proto, sub: u8) {
-    {
+    let entries: Vec<Learned> = {
         let mut l = learned().lock().unwrap();
         // 去重键必须带槽位：荣源接收器一个 VID:PID 会同时产出键盘和鼠标两条
         if l.iter().any(|(v, p, s2, _, _)| *v == d.vid && *p == d.pid && *s2 == slot) {
             return;
         }
         l.push((d.vid, d.pid, slot, proto, sub));
+        l.clone()
+    };
+    let mut body = String::new();
+    for (vid, pid, slot, proto, sub) in entries {
+        body.push_str(&format!("{:04X}:{:04X}|{}|{}|{}\n", vid, pid, slot.tag(), proto.tag(), sub));
     }
-    let line = format!("{:04X}:{:04X}|{}|{}|{}\n", d.vid, d.pid, slot.tag(), proto.tag(), sub);
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(learn_path()) {
-        let _ = f.write_all(line.as_bytes());
-    }
+    let _ = crate::diag::write_atomic(&learn_path(), body.as_bytes());
 }
 
 // ---------------- 接口筛选 ----------------
@@ -503,18 +505,10 @@ fn clean_product_name(name: &str) -> String {
 
 // ---------------- 协议读取 ----------------
 
-/// 锂电开路电压 → 剩余电量。与 `hidpp::lithium_percent` 共用同一张表。
-/// 旧表把 3.7 V 记成 50%，但 3.7 V 在负载下通常只剩 20% 左右，
-/// 会出现「显示一半、几分钟后直接关机」。低端必须保守，读不准也要提前报警。
+/// 锂电开路电压 → 剩余电量。曲线表全项目只保留一份（`hidpp::lithium_percent`），
+/// 这里直接复用，避免两份表改一处漏一处。低端刻意保守，读不准也要提前报警。
 fn percent_from_mv(mv: i32) -> u8 {
-    const MV: [i32; 13] = [4186, 4067, 3989, 3922, 3859, 3811, 3778, 3751, 3717, 3671, 3646, 3579, 3500];
-    const PCT: [u8; 13] = [100, 90, 80, 70, 60, 50, 40, 30, 20, 10, 5, 2, 0];
-    for i in 0..MV.len() {
-        if mv >= MV[i] {
-            return PCT[i];
-        }
-    }
-    0
+    crate::hidpp::lithium_percent(mv)
 }
 
 /// Compx / AULA 系电量查询。
@@ -1801,13 +1795,16 @@ pub fn feat_report(devices: &[HidPath]) -> String {
     out.push_str("BatteryTray feature report 扫描（只读，不改设备状态）\n");
     out.push_str("==================================================\n");
     for d in devices {
+        // 只扫厂商私有页接口：标准 HID 页（键盘 / 鼠标 / 多媒体等）的 feature 报表与电量无关，
+        // 对所有 feat_len>0 的接口做 0..255 全 ID 探测会把其它外设的数据带进可上传的诊断日志。
+        if d.usage_page < 0xFF00 || unrelated_peripheral(&d.product) {
+            continue;
+        }
         if d.feat_len == 0 {
-            if d.usage_page >= 0xFF00 && !unrelated_peripheral(&d.product) {
-                out.push_str(&format!(
-                    "\n== {:04X}:{:04X} page={:04X} usage={:04X} in={} feat=0  {}\n  （无 feature 报表，无法扫描）\n",
-                    d.vid, d.pid, d.usage_page, d.usage, d.in_len, d.product
-                ));
-            }
+            out.push_str(&format!(
+                "\n== {:04X}:{:04X} page={:04X} usage={:04X} in={} feat=0  {}\n  （无 feature 报表，无法扫描）\n",
+                d.vid, d.pid, d.usage_page, d.usage, d.in_len, d.product
+            ));
             continue;
         }
         if d.feat_len > 512 {
@@ -2031,6 +2028,34 @@ mod tests {
         disconnected[14] = 0;
         disconnected[31] = checksum_sum(&disconnected, 4, 31);
         assert!(parse_ajazz(&disconnected).is_none());
+    }
+
+    #[test]
+    fn feat_report_only_probes_vendor_pages() {
+        let mk = |page: u16, usage: u16, feat_len: u16, product: &str| HidPath {
+            path: vec![0],
+            vid: 0x1234,
+            pid: 0x5678,
+            usage_page: page,
+            usage,
+            in_len: 64,
+            out_len: 0,
+            feat_len,
+            product: product.to_string(),
+        };
+        let devices = vec![
+            // 标准 HID 页（键盘页）即使带 feature 报表也不探测
+            mk(0x0001, 0x0006, 8, "StdHidFeatureDevice"),
+            // 厂商页但属于音频外设，同样跳过
+            mk(0xFF00, 0x0001, 64, "USB Audio Device"),
+            // 厂商页但没有 feature 通道：保留说明行
+            mk(0xFF00, 0x0001, 0, "VendorFeatZero"),
+        ];
+        let out = feat_report(&devices);
+        assert!(!out.contains("StdHidFeatureDevice"));
+        assert!(!out.contains("USB Audio Device"));
+        assert!(out.contains("VendorFeatZero"));
+        assert!(out.contains("无 feature 报表"));
     }
 
     #[test]

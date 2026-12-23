@@ -119,6 +119,11 @@ v1.3.0 起按协议族适配，不再逐个型号写死，同方案的键鼠插�
   BatteryTray.exe --sniff    生成 sniff.txt      被动监听（期间摇鼠标 / 敲键盘）
   BatteryTray.exe --bt       生成 bt.txt         蓝牙设备电量 + 通道自检
 
-以上命令都只发只读查询，不改设备状态、不改配置。
+以上 8 条诊断命令都只发只读查询，不改设备状态、不改配置；
+产物不含本机文件路径和用户名（蓝牙报告里有蓝牙设备名，公开前先看一眼）。
+
+开发者调试入口 --kbcmd、--kbraw、--kbfeat、--dump、--fonttest 只在源码 debug 构建
+（cargo run -- ...）里提供，发布版已移除；其中 --kbcmd 能发送任意命令字节，
+不是只读入口，仅用于自有设备的协议调试。
 
 https://github.com/cocoupup/BatteryTray

@@ -206,6 +206,8 @@ static TX: OnceLock<Mutex<Option<Sender<Job>>>> = OnceLock::new();
 static mut TRAY_HWND: HWND = ptr::null_mut();
 static mut CARD_HWND: HWND = ptr::null_mut();
 static mut ICON: HICON = ptr::null_mut();
+/// 托盘图标是否已加入通知栏；NIM_ADD 失败时由 WM_TIMER 重试，不把静默失败变成无图标常驻
+static mut TRAY_ADDED: bool = false;
 static mut CARD_VISIBLE: bool = false;
 static mut ICON_RECT: [i32; 4] = [0; 4];
 static mut CARD_ANCHOR: (i32, i32) = (0, 0);
@@ -221,7 +223,7 @@ fn snap() -> &'static Mutex<Snapshot> {
 
 /// 蓝牙通道兜底：HID 私有报表读不到时（例如设备直接走蓝牙），
 /// 读系统缓存的蓝牙电量属性。20 秒一次，避免频繁枚举设备树。
-fn bt_fallback(hints: &[&str]) -> Option<(u8, bool)> {
+fn bt_devices() -> Vec<bt::BtDev> {
     static CACHE: OnceLock<Mutex<(u64, Vec<bt::BtDev>)>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new((0, Vec::new())));
     let mut g = cache.lock().unwrap();
@@ -230,13 +232,47 @@ fn bt_fallback(hints: &[&str]) -> Option<(u8, bool)> {
         g.1 = bt::list();
         g.0 = now;
     }
-    for d in g.1.iter() {
-        let n = d.name.to_lowercase();
-        if hints.iter().any(|h| n.contains(h)) {
-            return Some((d.level, false));
+    g.1.clone()
+}
+
+/// 从同一份蓝牙快照里给两个槽位分配兜底电量：先给键盘挑，挑中的设备对鼠标不可再选，
+/// 避免同一台蓝牙设备同时被填进键盘和鼠标两个槽位（`kb_needs`/`ms_needs` 表示该槽位需要兜底）。
+fn bt_fallback_pair(
+    devs: &[bt::BtDev],
+    kb_hints: &[&str],
+    ms_hints: &[&str],
+    kb_needs: bool,
+    ms_needs: bool,
+) -> (Option<(u8, bool)>, Option<(u8, bool)>) {
+    let find = |hints: &[&str], taken: &[usize]| -> Option<usize> {
+        devs.iter().enumerate().find_map(|(i, d)| {
+            if taken.contains(&i) {
+                return None;
+            }
+            let n = d.name.to_lowercase();
+            if hints.iter().any(|h| n.contains(h)) {
+                Some(i)
+            } else {
+                None
+            }
+        })
+    };
+    let mut taken: Vec<usize> = Vec::new();
+    let mut kb = None;
+    let mut ms = None;
+    if kb_needs {
+        if let Some(i) = find(kb_hints, &taken) {
+            kb = Some((devs[i].level, false));
+            taken.push(i);
         }
     }
-    None
+    if ms_needs {
+        if let Some(i) = find(ms_hints, &taken) {
+            ms = Some((devs[i].level, false));
+            taken.push(i);
+        }
+    }
+    (kb, ms)
 }
 
 const KB_BT_HINTS: &[&str] = &["mini60", "mini 60", "aula", "狼蛛"];
@@ -252,14 +288,16 @@ fn refresh_once() {
     let mut kb_bt = false;
     let mut ms_bt = false;
 
-    if kb_res.is_none() {
-        if let Some((lvl, chg)) = bt_fallback(KB_BT_HINTS) {
+    let kb_needs_bt = kb_res.is_none();
+    let ms_needs_bt = ms_res.is_none();
+    if kb_needs_bt || ms_needs_bt {
+        let devs = bt_devices();
+        let (kb_fb, ms_fb) = bt_fallback_pair(&devs, KB_BT_HINTS, MS_BT_HINTS, kb_needs_bt, ms_needs_bt);
+        if let Some((lvl, chg)) = kb_fb {
             kb_res = Some((lvl, chg));
             kb_bt = true;
         }
-    }
-    if ms_res.is_none() {
-        if let Some((lvl, chg)) = bt_fallback(MS_BT_HINTS) {
+        if let Some((lvl, chg)) = ms_fb {
             ms_res = Some((lvl, chg));
             ms_bt = true;
         }
@@ -303,7 +341,9 @@ fn refresh_once() {
 
 
 
-/// 向键盘接收器发送指定命令并打印原始应答（只读命令，如 0x05 型号码）。
+/// 向键盘接收器发送指定命令字节并打印原始应答：开发者调试入口，可发送任意命令字节，
+/// 并非只读。只在 debug 构建（cargo run）中编译；发布构建由 DEV_ONLY_ARGS 直接拒绝。
+#[cfg(debug_assertions)]
 fn kb_cmd(cmd: u8) {
     let mut out = String::new();
     let devices = hid::enumerate();
@@ -324,7 +364,8 @@ fn kb_cmd(cmd: u8) {
     let _ = std::fs::write("kbcmd.txt", out);
 }
 
-/// 扫描 feature report，寻找比 0x4A 更细的电量数据（只读）。
+/// 扫描 feature report，寻找比 0x4A 更细的电量数据（只读，仅 debug 构建）。
+#[cfg(debug_assertions)]
 fn kb_feat() {
     let mut out = String::new();
     let devices = hid::enumerate();
@@ -345,7 +386,8 @@ fn kb_feat() {
     let _ = std::fs::write("kbfeat.txt", out);
 }
 
-/// 连续读取键盘原始应答，用于核对电量字段是否可信。
+/// 连续读取键盘原始应答，用于核对电量字段是否可信（仅 debug 构建）。
+#[cfg(debug_assertions)]
 fn kb_raw() {
     let mut out = String::new();
     let devices = hid::enumerate();
@@ -385,14 +427,31 @@ fn state_path() -> std::path::PathBuf {
 }
 
 fn save_state() {
-    let s = snap().lock().unwrap();
-    let fmt = |d: &DevState| match d.level {
-        Some(l) => format!("{}|{}|{}", l, d.charging as u8, d.updated),
-        None => "-".to_string(),
+    let body = {
+        let s = snap().lock().unwrap();
+        let fmt = |d: &DevState| match d.level {
+            Some(l) => format!("{}|{}|{}", l, d.charging as u8, d.updated),
+            None => "-".to_string(),
+        };
+        format!("{}\n{}\n", fmt(&s.kb), fmt(&s.ms))
     };
-    let _ = std::fs::write(state_path(), format!("{}
-{}
-", fmt(&s.kb), fmt(&s.ms)));
+    // 原子写：写到一半断电也不会留下半截的 last.txt
+    let _ = crate::diag::write_atomic(&state_path(), body.as_bytes());
+}
+
+/// 解析 last.txt 的一行：`电量|充电|时间戳`；电量超出 0..=100 的脏数据按缺失处理。
+fn parse_state_line(line: &str) -> Option<(u8, bool, u64)> {
+    let f: Vec<&str> = line.split('|').collect();
+    if f.len() != 3 || f[0] == "-" {
+        return None;
+    }
+    let (Ok(l), Ok(c), Ok(t)) = (f[0].parse::<u8>(), f[1].parse::<u8>(), f[2].parse::<u64>()) else {
+        return None;
+    };
+    if l > 100 {
+        return None;
+    }
+    Some((l, c != 0, t))
 }
 
 fn load_state() {
@@ -404,11 +463,8 @@ fn load_state() {
     let mut s = snap().lock().unwrap();
     let mut parsed: [(Option<u8>, bool, u64); 2] = [(None, false, 0), (None, false, 0)];
     for i in 0..2 {
-        let f: Vec<&str> = parts[i].split('|').collect();
-        if f.len() == 3 && f[0] != "-" {
-            if let (Ok(l), Ok(c), Ok(t)) = (f[0].parse::<u8>(), f[1].parse::<u8>(), f[2].parse::<u64>()) {
-                parsed[i] = (Some(l), c != 0, t);
-            }
+        if let Some((l, c, t)) = parse_state_line(parts[i]) {
+            parsed[i] = (Some(l), c, t);
         }
     }
     if let Some(l) = parsed[0].0 {
@@ -425,6 +481,7 @@ fn load_state() {
 
 // ---------------- 调试输出 ----------------
 
+#[cfg(debug_assertions)]
 fn write_bmp(path: &str, bg: (u8, u8, u8), surf: &Surface, scale: i32) {
     let w = surf.w * scale;
     let h = surf.h * scale;
@@ -464,15 +521,18 @@ fn write_bmp(path: &str, bg: (u8, u8, u8), surf: &Surface, scale: i32) {
     let _ = std::fs::write(path, out);
 }
 
+#[cfg(debug_assertions)]
 fn trace(m: &str) {
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("trace.txt") {
+    let path = crate::diag::debug_file("trace.txt");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{}", m);
     }
 }
 
+#[cfg(debug_assertions)]
 fn debug_dump() {
-    let _ = std::fs::write("trace.txt", "");
+    let _ = std::fs::write(crate::diag::debug_file("trace.txt"), "");
     trace("start");
     let mut txt = String::new();
     for d in hid::enumerate() {
@@ -528,7 +588,7 @@ fn debug_dump() {
     let icon_surf = icon_surface([(kb, false, kb_charging), (ms, false, ms_charging)]);
     write_bmp("icon_debug.bmp", (236, 240, 246), &icon_surf, 12);
     trace("icon written");
-    let _ = std::fs::write("probe_debug.txt", txt);
+    let _ = std::fs::write(crate::diag::debug_file("probe_debug.txt"), txt);
 }
 
 // ---------------- 图标 ----------------
@@ -689,18 +749,34 @@ fn build_icon(states: [(Option<u8>, bool, bool); 2]) -> HICON {
 
 static mut WM_TASKBAR_CREATED: u32 = 0;
 
-fn add_tray() {
+/// 添加托盘图标；图标句柄统一由 `ICON` 托管（不再出现临时构建未保存、之后漏释放的句柄）。
+/// 返回是否添加成功：explorer 尚未就绪等场景失败时由 WM_TIMER 重试，TaskbarCreated 广播也会再次触发。
+fn add_tray() -> bool {
     unsafe {
+        if TRAY_HWND.is_null() {
+            return false;
+        }
+        if ICON.is_null() {
+            ICON = build_icon([(None, false, false), (None, false, false)]);
+        }
+        if ICON.is_null() {
+            return false;
+        }
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = TRAY_HWND;
         nid.uID = 1;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         nid.uCallbackMessage = WM_TRAY;
-        nid.hIcon = if ICON.is_null() { build_icon([(None, false, false), (None, false, false)]) } else { ICON };
-        Shell_NotifyIconW(NIM_ADD, &mut nid);
+        nid.hIcon = ICON;
+        if Shell_NotifyIconW(NIM_ADD, &mut nid) == 0 {
+            TRAY_ADDED = false;
+            return false;
+        }
+        TRAY_ADDED = true;
         nid.uVersion = NOTIFYICON_VERSION_4;
         Shell_NotifyIconW(NIM_SETVERSION, &mut nid);
+        true
     }
 }
 
@@ -736,7 +812,13 @@ fn update_tray() {
             let stale = is_stale(d, now);
             (if d.present { d.level } else { None }, stale, d.present && d.charging)
         };
+        if TRAY_HWND.is_null() {
+            return;
+        }
         let icon = build_icon([state(&s.kb), state(&s.ms)]);
+        if icon.is_null() {
+            return;
+        }
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = TRAY_HWND;
@@ -744,11 +826,18 @@ fn update_tray() {
         nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
         nid.uCallbackMessage = WM_TRAY;
         nid.hIcon = icon;
-        if !ICON.is_null() {
-            DestroyIcon(ICON);
+        let old = ICON;
+        // 先让通知栏接收新图标，成功后再销毁旧句柄；失败时旧句柄还在通知栏使用中，不能先销毁
+        if Shell_NotifyIconW(NIM_MODIFY, &mut nid) != 0 {
+            ICON = icon;
+            if !old.is_null() {
+                DestroyIcon(old);
+            }
+        } else if old.is_null() {
+            ICON = icon;
+        } else {
+            DestroyIcon(icon);
         }
-        ICON = icon;
-        Shell_NotifyIconW(NIM_MODIFY, &mut nid);
     }
 }
 
@@ -987,6 +1076,7 @@ fn capture_backdrop(x: i32, y: i32, w: i32, h: i32) -> Backdrop {
 }
 
 /// 预览用：伪造一张柔和渐变背景，便于观察玻璃质感。
+#[cfg(debug_assertions)]
 fn synthetic_backdrop(w: i32, h: i32) -> Backdrop {
     let sc = 4;
     let sw = w / sc + 2;
@@ -1651,13 +1741,10 @@ fn clear_removed_charge_sources() {
     }
 }
 
-fn poll_wait_secs(fresh: bool, discharging: bool, charging: bool) -> u64 {
-    if !fresh || discharging || charging {
-        5
-    } else {
-        30
-    }
-}
+/// 后台轮询间隔（秒）：充电 / 放电时 5 秒一轮，及时呼应插拔。
+/// 说明：只要数据新鲜（两个槽位都有未过期电量），设备必然 present 且处于充电或放电，
+/// 旧代码里「完全空闲 30 秒」的分支没有任何可达组合，已收口为固定 5 秒（行为与之前一致）。
+const POLL_WAIT_SECS: u64 = 5;
 
 // ---------------- 窗口过程 ----------------
 
@@ -1715,6 +1802,13 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             0
         }
         WM_TIMER => {
+            if !TRAY_ADDED {
+                // 启动时通知栏没准备好等场景：定时重试添加，成功后立刻换上当前电量图标
+                if add_tray() {
+                    update_tray();
+                }
+                return 0;
+            }
             if MENU_OPEN {
                 return 0;
             }
@@ -1827,7 +1921,7 @@ fn occupant_message_from(requester_is_tray: bool, tray_present: bool, diag_prese
         if tray_present {
             "托盘程序已在运行，请勿重复启动"
         } else if diag_present {
-            "另一个诊断命令正在运行，请等它结束后再启动托盘程序"
+            "有诊断命令正在运行，请等它结束后再启动托盘程序"
         } else {
             "BatteryTray 正在运行，请先退出后再启动托盘程序"
         }
@@ -1874,16 +1968,80 @@ fn acquire_single_instance(requester_is_tray: bool, role_mutex: &str) -> Result<
 /// --rules / --bt 只做只读枚举、不发帧，不在此列。
 fn cli_diagnostic_requested(args: &[String]) -> bool {
     args.iter().any(|a| {
-        matches!(
-            a.as_str(),
-            "--diag" | "--scan" | "--probe" | "--read" | "--feat" | "--sniff" | "--dump"
-                | "--kbcmd" | "--kbfeat" | "--kbraw" | "--fonttest"
-        )
+        matches!(a.as_str(), "--diag" | "--scan" | "--probe" | "--read" | "--feat" | "--sniff")
+            || (cfg!(debug_assertions) && DEV_ONLY_ARGS.contains(&a.as_str()))
     })
+}
+
+/// 开发者调试入口：只在 debug 构建（cargo run / cargo test）里提供；发布构建会明确拒绝。
+const DEV_ONLY_ARGS: &[&str] = &["--dump", "--kbcmd", "--kbfeat", "--kbraw", "--fonttest"];
+#[cfg(not(debug_assertions))]
+const DEV_ONLY_MSG: &str =
+    "调试命令（--dump / --kbcmd / --kbfeat / --kbraw / --fonttest）只在开发者构建中提供，发布版已移除；源码调试请用 cargo run --";
+
+/// 开发者调试入口分发（仅 debug 构建编译）。返回 true 表示命令已执行，调用方直接结束。
+#[cfg(debug_assertions)]
+fn run_dev_command(args: &[String]) -> bool {
+    if args.iter().any(|a| a == "--dump") {
+        debug_dump();
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--kbcmd") {
+        let cmd = args
+            .get(i + 1)
+            .and_then(|v| u8::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0x4A);
+        kb_cmd(cmd);
+        return true;
+    }
+    if args.iter().any(|a| a == "--kbfeat") {
+        kb_feat();
+        return true;
+    }
+    if args.iter().any(|a| a == "--kbraw") {
+        kb_raw();
+        return true;
+    }
+    if args.iter().any(|a| a == "--fonttest") {
+        let geo = measure_card_with(vec!["X99 V2  100%".to_string(), "G04  80%".to_string()]);
+        let bd = synthetic_backdrop(geo.w, geo.h);
+        let cases: [(&str, &str, f32, f32); 6] = [
+            ("a_mix35", "", 0.35, 1.0),
+            ("b_mix20", "", 0.20, 1.0),
+            ("c_mix0", "", 0.0, 1.0),
+            ("d_semi60", "Segoe UI Semilight", 0.60, 1.0),
+            ("e_semi35", "Segoe UI Semilight", 0.35, 1.0),
+            ("f_semi60t", "Segoe UI Semilight", 0.60, 1.12),
+        ];
+        for (name, face, mix, gamma) in cases {
+            unsafe {
+                TEXT_MODE = 3;
+                TEXT_MIX = mix;
+                TEXT_GAMMA = gamma;
+                TEXT_FACE = if face.is_empty() { None } else { Some(wide(face)) };
+            }
+            let g2 = measure_card_with(vec!["X99 V2  100%".to_string(), "G04  80%".to_string()]);
+            let card = build_card_at(&g2, &bd, 11);
+            write_bmp(&format!("font_{}.bmp", name), (250, 250, 252), &card, 1);
+        }
+        unsafe {
+            TEXT_MODE = 3;
+            TEXT_GAMMA = 1.0;
+            TEXT_MIX = 0.20;
+            TEXT_FACE = None;
+        }
+        return true;
+    }
+    false
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // 发布构建不含开发者调试入口：明确拒绝，避免落到托盘模式被当成普通启动
+    #[cfg(not(debug_assertions))]
+    if args.iter().any(|a| DEV_ONLY_ARGS.contains(&a.as_str())) {
+        cli_fail(DEV_ONLY_MSG, 2);
+    }
     // 诊断类命令行运行期间也持有同一个单实例互斥体：托盘与诊断命令、诊断命令之间双向互斥
     let _cli_guard = if cli_diagnostic_requested(&args) {
         match acquire_single_instance(false, DIAG_ROLE_MUTEX) {
@@ -1893,6 +2051,11 @@ fn main() {
     } else {
         None
     };
+    // 开发者调试入口（仅 debug 构建存在）
+    #[cfg(debug_assertions)]
+    if run_dev_command(&args) {
+        return;
+    }
     if args.iter().any(|a| a == "--diag") {
         // 与右键菜单「设置 → 设备检测」相同的日志，写到当前目录
         // 被动监听要在运行中提示用户操作设备；自动化跑用 --no-prompt 跳过弹窗。
@@ -1929,59 +2092,6 @@ fn main() {
     if args.iter().any(|a| a == "--bt") {
         std::process::exit(write_cli_file("bt.txt", &bt::report()));
     }
-    if args.iter().any(|a| a == "--dump") {
-        debug_dump();
-        return;
-    }
-    if let Some(i) = args.iter().position(|a| a == "--kbcmd") {
-        let cmd = args
-            .get(i + 1)
-            .and_then(|v| u8::from_str_radix(v.trim_start_matches("0x"), 16).ok())
-            .unwrap_or(0x4A);
-        kb_cmd(cmd);
-        return;
-    }
-    if args.iter().any(|a| a == "--kbfeat") {
-        kb_feat();
-        return;
-    }
-    if args.iter().any(|a| a == "--kbraw") {
-        kb_raw();
-        return;
-    }
-    if args.iter().any(|a| a == "--fonttest") {
-        let geo = measure_card_with(vec!["X99 V2  100%".to_string(), "G04  80%".to_string()]);
-        let bd = synthetic_backdrop(geo.w, geo.h);
-        let cases: [(&str, &str, f32, f32); 6] = [
-            ("a_mix35", "", 0.35, 1.0),
-            ("b_mix20", "", 0.20, 1.0),
-            ("c_mix0", "", 0.0, 1.0),
-            ("d_semi60", "Segoe UI Semilight", 0.60, 1.0),
-            ("e_semi35", "Segoe UI Semilight", 0.35, 1.0),
-            ("f_semi60t", "Segoe UI Semilight", 0.60, 1.12),
-        ];
-        for (name, face, mix, gamma) in cases {
-            unsafe {
-                TEXT_MODE = 3;
-                TEXT_MIX = mix;
-                TEXT_GAMMA = gamma;
-                TEXT_FACE = if face.is_empty() { None } else { Some(wide(face)) };
-            }
-            let g2 = measure_card_with(vec!["X99 V2  100%".to_string(), "G04  80%".to_string()]);
-            let card = build_card_at(&g2, &bd, 11);
-            write_bmp(&format!("font_{}.bmp", name), (250, 250, 252), &card, 1);
-        }
-        unsafe {
-            TEXT_FACE = None;
-        }
-        unsafe {
-            TEXT_MODE = 3;
-            TEXT_GAMMA = 1.0;
-            TEXT_MIX = 0.20;
-            TEXT_FACE = None;
-        }
-        return;
-    }
     if args.iter().any(|a| a == "--autostart") {
         set_autostart(true);
         return;
@@ -2015,6 +2125,10 @@ fn main() {
         RegisterClassExW(&wc);
 
         TRAY_HWND = CreateWindowExW(0, cls.as_ptr(), cls.as_ptr(), WS_POPUP, 0, 0, 0, 0, ptr::null_mut(), ptr::null_mut(), inst, ptr::null_mut());
+        if TRAY_HWND.is_null() {
+            cli_report("无法创建托盘窗口，程序无法启动");
+            return;
+        }
 
         let card_cls = wide("BatteryTrayCard");
         let mut wc2: WNDCLASSEXW = std::mem::zeroed();
@@ -2034,6 +2148,10 @@ fn main() {
             inst,
             ptr::null_mut(),
         );
+        if CARD_HWND.is_null() {
+            cli_report("无法创建悬浮卡片窗口，程序无法启动");
+            return;
+        }
         // 圆角由自己绘制；交给 DWM 会在窗口矩形（含投影留白）上画一圈边框
 
         // 托盘图标
@@ -2056,27 +2174,8 @@ fn main() {
             refresh_once();
             save_state();
             PostMessageW(hwnd_val as HWND, WM_REFRESHED, 0, 0);
-            // 数据都新鲜时低频轮询；有设备没读到就高频重试（键盘一按就醒来）
-            let now = now_ms();
-            let fresh = {
-                let s = snap().lock().unwrap();
-                let ok = |d: &DevState| d.level.is_some() && now.saturating_sub(d.updated) < 120_000;
-                ok(&s.kb) && ok(&s.ms)
-            };
-            // 放电/充电时 5 s 一轮，及时发现插拔；完全空闲时 30 s 足够
-            let discharging = {
-                let s = snap().lock().unwrap();
-                let d = |x: &DevState| x.present && x.level.is_some() && !x.charging;
-                d(&s.kb) || d(&s.ms)
-            };
-            let charging = {
-                let s = snap().lock().unwrap();
-                let d = |x: &DevState| x.present && x.charging;
-                d(&s.kb) || d(&s.ms)
-            };
-            let wait = poll_wait_secs(fresh, discharging, charging);
             // 诊断和刷新在同一线程：诊断期间不读数，跑完回到循环开头立刻补读一次
-            if let Ok(Job::Diagnose) = rx.recv_timeout(std::time::Duration::from_secs(wait)) {
+            if let Ok(Job::Diagnose) = rx.recv_timeout(std::time::Duration::from_secs(POLL_WAIT_SECS)) {
                 run_diagnose(hwnd_val as HWND);
             }
         });
@@ -2231,7 +2330,11 @@ mod tests {
         let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert!(cli_diagnostic_requested(&v(&["BatteryTray.exe", "--diag"])));
         assert!(cli_diagnostic_requested(&v(&["BatteryTray.exe", "--read"])));
-        assert!(cli_diagnostic_requested(&v(&["BatteryTray.exe", "--kbcmd", "0x05"])));
+        // 调试入口只在 debug 构建里参与互斥判定；release 构建由 DEV_ONLY_ARGS 在更早处直接拒绝
+        assert_eq!(
+            cli_diagnostic_requested(&v(&["BatteryTray.exe", "--kbcmd", "0x05"])),
+            cfg!(debug_assertions)
+        );
         // 只读枚举命令和托盘模式不用抢设备帧
         assert!(!cli_diagnostic_requested(&v(&["BatteryTray.exe", "--rules"])));
         assert!(!cli_diagnostic_requested(&v(&["BatteryTray.exe", "--bt"])));
@@ -2252,7 +2355,8 @@ mod tests {
         let tray_tray = occupant_message_from(true, true, false);
         assert!(tray_tray.contains("托盘程序已在运行") && !tray_tray.contains("诊断"));
         let tray_diag = occupant_message_from(true, false, true);
-        assert!(tray_diag.contains("诊断命令正在运行") && tray_diag.contains("托盘"));
+        assert!(tray_diag.contains("有诊断命令正在运行") && tray_diag.contains("托盘"));
+        assert!(!tray_diag.contains("另一个诊断命令"));
         assert!(!tray_diag.contains("再运行诊断命令"));
         let tray_unknown = occupant_message_from(true, false, false);
         assert!(tray_unknown.contains("托盘程序") && !tray_unknown.contains("再运行诊断命令"));
@@ -2291,11 +2395,51 @@ mod tests {
     }
 
     #[test]
-    fn charging_and_discharging_use_fast_polling() {
-        assert_eq!(poll_wait_secs(true, false, true), 5);
-        assert_eq!(poll_wait_secs(true, true, false), 5);
-        assert_eq!(poll_wait_secs(false, false, false), 5);
-        assert_eq!(poll_wait_secs(true, false, false), 30);
+    fn polling_interval_stays_fast_to_catch_plug_events() {
+        // 旧代码的 30 秒分支不可达（数据新鲜时设备必然在充电或放电），收口为固定 5 秒
+        assert_eq!(POLL_WAIT_SECS, 5);
+    }
+
+    #[test]
+    fn dev_only_commands_are_gated_and_listed() {
+        // 5 个开发者调试入口都要在门控名单里，并且 debug 构建（测试即 debug）仍然识别为诊断命令
+        for a in ["--dump", "--kbcmd", "--kbfeat", "--kbraw", "--fonttest"] {
+            assert!(DEV_ONLY_ARGS.contains(&a), "{a}");
+            let args = vec!["BatteryTray.exe".to_string(), a.to_string()];
+            assert_eq!(cli_diagnostic_requested(&args), cfg!(debug_assertions), "{a}");
+        }
+        assert_eq!(DEV_ONLY_ARGS.len(), 5);
+    }
+
+    #[test]
+    fn bt_fallback_never_assigns_same_device_to_both_slots() {
+        let devs = vec![
+            bt::BtDev { name: "ATK 键盘".to_string(), level: 80 },
+            bt::BtDev { name: "AULA 鼠标".to_string(), level: 55 },
+        ];
+        // hints 重叠在同一台设备：键盘先拿走，鼠标不能重复命中同一台
+        let (kb, ms) = bt_fallback_pair(&devs, &["atk"], &["atk"], true, true);
+        assert_eq!(kb, Some((80, false)));
+        assert_eq!(ms, None);
+        // 两个槽位各命中不同设备
+        let (kb2, ms2) = bt_fallback_pair(&devs, &["atk"], &["aula"], true, true);
+        assert_eq!(kb2, Some((80, false)));
+        assert_eq!(ms2, Some((55, false)));
+        // 键盘不需要兜底时，唯一匹配的设备留给鼠标
+        let (kb3, ms3) = bt_fallback_pair(&devs, &["atk"], &["atk"], false, true);
+        assert_eq!(kb3, None);
+        assert_eq!(ms3, Some((80, false)));
+    }
+
+    #[test]
+    fn state_file_rejects_out_of_range_level() {
+        assert_eq!(parse_state_line("55|1|123456"), Some((55, true, 123456)));
+        assert_eq!(parse_state_line("0|0|9"), Some((0, false, 9)));
+        assert_eq!(parse_state_line("101|0|9"), None);
+        assert_eq!(parse_state_line("255|0|9"), None);
+        assert_eq!(parse_state_line("-"), None);
+        assert_eq!(parse_state_line("55|1"), None);
+        assert_eq!(parse_state_line("55|x|9"), None);
     }
 
     #[test]

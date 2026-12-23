@@ -41,6 +41,8 @@ cargo build --release
 - 只支持 Windows 10 / 11，手写 Win32 FFI，**零第三方 crate**，不要为了几行代码加依赖。
 - 提交前跑 `cargo test` 和 `cargo build --release --locked`；改协议再加一个针对回包布局的用例。
 - 只发只读查询帧，不要引入会改设备配置（灯光、宏、DPI）的写入。
+- 发布构建不包含调试入口 `--kbcmd`、`--kbraw`、`--kbfeat`、`--dump`、`--fonttest`：它们在 `#[cfg(debug_assertions)]` 下编译，需要用 `cargo run -- --kbcmd 0x05` 这类 debug 构建运行。`--kbcmd` 能发送任意命令字节（不只是只读），只应在调试自有设备时使用。
+- 诊断产物必须脱敏：不要往报告里加本机路径或用户名，新增诊断字段沿用 VID:PID、产品名、原始报文这类设备信息；feature 扫描只针对厂商私有页接口（`usage_page >= 0xFF00`）。debug 构建的 `trace.txt` / `probe_debug.txt` 写到 `%LOCALAPPDATA%\BatteryTray\`，其余诊断产物仍在当前目录；`probe_debug.txt` 会列出 HID 设备接口路径，只用于本地调试，不要附进 issue。
 - 匹配周围代码风格；注释只写代码看不出的「为什么」。
 
 ## 提交 PR

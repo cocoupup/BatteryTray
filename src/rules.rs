@@ -218,10 +218,6 @@ pub(crate) fn places() -> Vec<(&'static str, PathBuf)> {
     v
 }
 
-pub fn dirs() -> Vec<PathBuf> {
-    places().into_iter().map(|(_, p)| p).collect()
-}
-
 struct Loaded {
     rules: Vec<Rule>,
     /// 加载期问题（文件读取/解析失败、规则缺字段或越界），每项一行可直接打印的说明，不含路径
@@ -457,17 +453,22 @@ pub fn hex_bytes(s: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// 单个加载位置的一行说明：只写位置标签与状态，不写本机绝对路径（路径里有用户名）。
+fn place_line(place: &str, exists: bool) -> String {
+    format!(
+        "{place}  protocols.json  {}\n",
+        if exists { "已读取" } else { "缺失" }
+    )
+}
+
 /// 报告用：把加载到的规则列表打出来，方便用户确认自己的 protocols.json 有没有被读到。
+/// 不打印完整路径：诊断产物可能被上传，只保留「exe 同目录 / 用户数据目录」这样的位置标识。
 pub fn report() -> String {
     let mut s = String::new();
     s.push_str("BatteryTray 声明式协议表（protocols.json）\n");
     s.push_str("==========================================\n\n");
-    for p in dirs() {
-        s.push_str(&format!(
-            "{}  {}\n",
-            if p.exists() { "已读取" } else { "缺失  " },
-            p.display()
-        ));
+    for (place, p) in places() {
+        s.push_str(&place_line(place, p.exists()));
     }
     s.push_str(&format!("\n规则数：{}\n", all().len()));
     for r in all() {
@@ -484,7 +485,7 @@ pub fn report() -> String {
         ));
     }
     if all().is_empty() {
-        s.push_str("\n没有可用规则。把 protocols.json 放到上面任一路径即可，格式见 README「适配新设备」。\n");
+        s.push_str("\n没有可用规则。把 protocols.json 放到上面任一位置即可，格式见 README「适配新设备」。\n");
     }
     let issues = issues_text(&hid::enumerate());
     if !issues.is_empty() {
@@ -766,6 +767,15 @@ mod tests {
         assert!(r.reply_ok(&[0x13, 0xCA, 0, 0, 0, 60]));
         assert!(!r.reply_ok(&[0x13, 0x4A, 0, 0, 0, 60])); // 厂商软件的其它回包
         assert!(!r.reply_ok(&[0x13, 0xCA])); // 太短
+    }
+
+    #[test]
+    fn rules_report_places_hide_absolute_paths() {
+        // 诊断产物会被上传：位置行只保留标签与状态，不能出现盘符/路径分隔符
+        let line = place_line("exe 同目录", true);
+        assert_eq!(line, "exe 同目录  protocols.json  已读取\n");
+        assert!(!line.contains(":\\") && !line.contains('/'));
+        assert_eq!(place_line("用户数据目录", false), "用户数据目录  protocols.json  缺失\n");
     }
 
     fn json_rule(s: &str) -> Result<Rule, String> {

@@ -213,20 +213,21 @@ impl Hidpp {
         if want == 0 || want > 64 {
             return None;
         }
-        let mut s = String::new();
+        let mut bytes: Vec<u8> = Vec::new();
         for chunk in 0..4 {
-            let q = self.call(idx, f, 1, &[(s.len() as u8), chunk])?;
-            let before = s.len();
+            let q = self.call(idx, f, 1, &[(bytes.len() as u8), chunk])?;
+            let before = bytes.len();
             for b in q {
-                if s.len() >= want || b == 0 {
+                if bytes.len() >= want || b == 0 {
                     break;
                 }
-                s.push(b as char);
+                bytes.push(b);
             }
-            if s.len() == before {
+            if bytes.len() == before {
                 break;
             }
         }
+        let s = decode_device_name(&bytes);
         if s.is_empty() {
             None
         } else {
@@ -250,7 +251,9 @@ impl Hidpp {
     }
 }
 
-fn lithium_percent(mv: i32) -> u8 {
+/// 锂电开路电压 → 剩余电量（全项目唯一一份曲线表，profiles 的电压法读数也用它）。
+/// 低端刻意保守：3.7 V 负载下通常只剩 20% 左右，宁可提前提示充电。
+pub(crate) fn lithium_percent(mv: i32) -> u8 {
     const V: [i32; 13] = [4186, 4067, 3989, 3922, 3859, 3811, 3778, 3751, 3717, 3671, 3646, 3579, 3500];
     const P: [u8; 13] = [100, 90, 80, 70, 60, 50, 40, 30, 20, 10, 5, 2, 0];
     for i in 0..V.len() {
@@ -259,6 +262,15 @@ fn lithium_percent(mv: i32) -> u8 {
         }
     }
     0
+}
+
+/// HID++ 设备名多数是 UTF-8，少数旧固件是 Latin-1/ASCII：
+/// 先按 UTF-8 严格解码，失败再按 Latin-1 逐字节映射，避免非 ASCII 名称变成乱码。
+fn decode_device_name(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    bytes.iter().map(|&b| b as char).collect()
 }
 
 /// 一台罗技设备：序号 + 槽位 + 名字
@@ -452,5 +464,16 @@ mod tests {
         assert_eq!(feat_get(&path, 1, 0x1000), None);
         let other = vec![0xAB01u16, 0xCD03];
         assert_eq!(feat_get(&other, 1, 0x1004), None);
+    }
+
+    #[test]
+    fn device_name_decodes_utf8_before_latin1() {
+        assert_eq!(decode_device_name(b"MX Master 3S"), "MX Master 3S");
+        // 中文 UTF-8 名称按 UTF-8 解码，不再逐字节变乱码
+        let zh = "罗技键盘".as_bytes();
+        assert_eq!(decode_device_name(zh), "罗技键盘");
+        // 旧固件的 Latin-1 字节不是合法 UTF-8 时退回 Latin-1 映射
+        assert_eq!(decode_device_name(&[0x41, 0xE9, 0x42]), "AéB");
+        assert_eq!(decode_device_name(&[]), "");
     }
 }

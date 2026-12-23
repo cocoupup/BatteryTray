@@ -142,14 +142,16 @@ cargo build --release
 | `BatteryTray.exe --read` | `read.txt` | 两个槽位各读一次，打印电量与原始应答，用来确认某型号到底通不通 |
 | `BatteryTray.exe --scan` | `scan_bt.txt` | 列出全部 HID 接口（VID:PID / usage / 长度 / 产品名）＋识别结果＋内置型号表 |
 | `BatteryTray.exe --probe` | `probe_raw.txt` | 对候选接口逐族发只读帧，输出原始应答，用来定位新协议；输入报表不足 8 字节的厂商接口不写帧，单列在后 |
-| `BatteryTray.exe --feat` | `feat.txt` | feature 报表全 ID 扫描，输入报表太短、写不了命令的接口靠它拿数据 |
+| `BatteryTray.exe --feat` | `feat.txt` | feature 报表全 ID 扫描（只扫厂商私有页 `usage_page >= 0xFF00` 的接口，并跳过音频/摄像头/触摸等无关外设），输入报表太短、写不了命令的接口靠它拿数据 |
 | `BatteryTray.exe --sniff` | `sniff.txt` | 并行被动监听厂商接口 6 秒（期间摇鼠标 / 敲键盘），看有没有主动推送的电量 |
 | `BatteryTray.exe --bt` | `bt.txt` | 蓝牙设备电量＋SetupAPI 通道自检（区分「没有蓝牙设备」和「程序读不到」） |
-| `BatteryTray.exe --rules` | `rules.txt` | 列出 `protocols.json` 的加载路径与每条规则（加型号先看这个） |
-| `BatteryTray.exe --kbraw` | `kbraw.txt` | 连续读键盘应答，核对电量字段可信度 |
-| `BatteryTray.exe --kbcmd 0x05` | `kbcmd.txt` | 向键盘发任意只读命令并打印应答 |
+| `BatteryTray.exe --rules` | `rules.txt` | 列出 `protocols.json` 的加载位置标签（exe 同目录 / 用户数据目录，不显示本机路径）与每条规则（加型号先看这个） |
 
-> 诊断命令会直接访问 HID 设备：托盘程序或另一个诊断命令正在运行时请先退出/等它结束再执行，否则会提示并返回退出码 2（`--rules`、`--bt` 只读枚举，不受限制）。除 `--kbraw`、`--kbcmd` 外，表中 8 条诊断命令（含 `--rules`）的产物写入失败时会报错并返回非零退出码；`--kbcmd`、`--kbraw`、`--kbfeat`、`--dump`、`--fonttest` 属调试入口，仍为尽力写入、失败不提示。
+> 诊断命令会直接访问 HID 设备：托盘程序或另一个诊断命令正在运行时请先退出/等它结束再执行，否则会提示并返回退出码 2（`--rules`、`--bt` 只读枚举，不受限制）。表中 8 条诊断命令（`--diag`、`--read`、`--scan`、`--probe`、`--feat`、`--sniff`、`--bt`、`--rules`）的产物写入失败时会报错并返回非零退出码。
+>
+> 隐私：上述诊断产物只包含设备产品名、VID:PID、HID 接口描述、原始报文与规则/缓存内容，**不含本机文件路径和用户名**；蓝牙报告会出现蓝牙设备名称，公开前先看一眼。诊断日志附带的缓存节也只含 `VID:PID|槽位|协议|子通道` 与电量/时间。仅 debug 构建的 `probe_debug.txt` 会列出 HID 设备接口路径（系统设备路径，不含用户名），属开发产物，不要随反馈上传。
+>
+> 调试入口：`--kbraw`、`--kbcmd`、`--kbfeat`、`--dump`、`--fonttest` 只在 debug 构建（`cargo run -- ...`）中提供，发布版遇到会提示并返回退出码 2。其中 `--kbcmd 0x05` 能向键盘发送任意命令字节，**不是只读入口**，仅用于自有设备的协议调试；debug 构建的 `trace.txt` / `probe_debug.txt` 写入 `%LOCALAPPDATA%\BatteryTray\`。
 
 ### 界面
 

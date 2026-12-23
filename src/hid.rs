@@ -97,21 +97,37 @@ pub fn enumerate() -> Vec<HidPath> {
             let cb = if std::mem::size_of::<usize>() == 8 { 8u32 } else { 6u32 };
             ptr::write_unaligned(buf.as_mut_ptr() as *mut u32, cb);
             let mut needed = 0u32;
-            if SetupDiGetDeviceInterfaceDetailW(
+            let mut ok = SetupDiGetDeviceInterfaceDetailW(
                 set,
                 &mut did,
                 buf.as_mut_ptr() as *mut c_void,
                 buf.len() as u32,
                 &mut needed,
                 ptr::null_mut(),
-            ) == 0
-            {
+            ) != 0;
+            // 超长接口路径会先返回 ERROR_INSUFFICIENT_BUFFER 并给出所需大小：扩容重试一次，
+            // 不再像以前那样静默跳过。上限 64 KiB，防御异常大的 needed。
+            if !ok && needed as usize > buf.len() && needed as usize <= 64 * 1024 {
+                buf.resize(needed as usize, 0);
+                ptr::write_unaligned(buf.as_mut_ptr() as *mut u32, cb);
+                needed = 0;
+                ok = SetupDiGetDeviceInterfaceDetailW(
+                    set,
+                    &mut did,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len() as u32,
+                    &mut needed,
+                    ptr::null_mut(),
+                ) != 0;
+            }
+            if !ok {
                 continue;
             }
             // 路径紧跟 cbSize 之后（偏移 4）
             let p = buf[4..].as_ptr() as *const u16;
+            let max_units = (buf.len() - 4) / 2;
             let mut len = 0usize;
-            while len * 2 < 2044 && *p.add(len) != 0 {
+            while len < max_units && *p.add(len) != 0 {
                 len += 1;
             }
             let mut path: Vec<u16> = std::slice::from_raw_parts(p, len).to_vec();
@@ -279,10 +295,15 @@ pub fn exchange(path: &[u16], frame: &[u8], accept: &dyn Fn(&[u8]) -> bool, dead
     }
 }
 
-/// 逐步诊断一次 0x13/0x4A 事务，结果写入 trace.txt。
+/// 逐步诊断一次 0x13/0x4A 事务，结果写入用户数据目录的 trace.txt（仅开发构建）。
+#[cfg(debug_assertions)]
 pub fn diagnose(path: &[u16]) {
     use std::io::Write;
-    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("trace.txt") else {
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(crate::diag::debug_file("trace.txt"))
+    else {
         return;
     };
     let Some(io) = Io::open(path, GENERIC_READ | GENERIC_WRITE) else {

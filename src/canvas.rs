@@ -114,6 +114,9 @@ impl Surface {
     pub fn to_icon(&self) -> HICON {
         unsafe {
             let hdc_screen = GetDC(ptr::null_mut());
+            if hdc_screen.is_null() {
+                return ptr::null_mut();
+            }
             let mut bi: BITMAPINFOHEADER = std::mem::zeroed();
             bi.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
             bi.biWidth = self.w;
@@ -143,7 +146,14 @@ impl Surface {
     pub fn present(&self, hwnd: HWND, x: i32, y: i32) {
         unsafe {
             let screen = GetDC(ptr::null_mut());
+            if screen.is_null() {
+                return;
+            }
             let mem = CreateCompatibleDC(screen);
+            if mem.is_null() {
+                ReleaseDC(ptr::null_mut(), screen);
+                return;
+            }
             let mut bi: BITMAPINFOHEADER = std::mem::zeroed();
             bi.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
             bi.biWidth = self.w;
@@ -153,6 +163,11 @@ impl Surface {
             bi.biCompression = BI_RGB;
             let mut bits: *mut u8 = ptr::null_mut();
             let bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+            if bmp.is_null() || bits.is_null() {
+                DeleteDC(mem);
+                ReleaseDC(ptr::null_mut(), screen);
+                return;
+            }
             let old = SelectObject(mem, bmp as HGDIOBJ);
             let out = std::slice::from_raw_parts_mut(bits as *mut u32, (self.w * self.h) as usize);
             for (i, p) in self.px.iter().enumerate() {
@@ -182,34 +197,42 @@ pub fn text_mask_ss(w: i32, h: i32, ss: i32, mix: f32, draw: impl FnOnce(HDC)) -
     let mut big = vec![0u8; (bw * bh) as usize];
     unsafe {
         let screen = GetDC(ptr::null_mut());
-        let mem = CreateCompatibleDC(screen);
-        let mut bi: BITMAPINFOHEADER = std::mem::zeroed();
-        bi.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        bi.biWidth = bw;
-        bi.biHeight = -bh;
-        bi.biPlanes = 1;
-        bi.biBitCount = 32;
-        bi.biCompression = BI_RGB;
-        let mut bits: *mut u8 = ptr::null_mut();
-        let bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
-        let old = SelectObject(mem, bmp as HGDIOBJ);
-        PatBlt(mem, 0, 0, bw, bh, 0x0000_0042); // BLACKNESS
-        draw(mem);
-        GdiFlush();
-        let src = std::slice::from_raw_parts(bits as *const u32, (bw * bh) as usize);
-        for (i, p) in src.iter().enumerate() {
-            let r = (p >> 16) & 0xFF;
-            let g = (p >> 8) & 0xFF;
-            let b = p & 0xFF;
-            // ClearType 的亚像素覆盖：取通道最大值会偏粗，三通道平均会偏细，按 mix 折中
-            let mx = r.max(g).max(b) as f32;
-            let av = ((r + g + b) / 3) as f32;
-            big[i] = (mx * mix + av * (1.0 - mix)).round().clamp(0.0, 255.0) as u8;
+        if !screen.is_null() {
+            let mem = CreateCompatibleDC(screen);
+            if !mem.is_null() {
+                let mut bi: BITMAPINFOHEADER = std::mem::zeroed();
+                bi.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                bi.biWidth = bw;
+                bi.biHeight = -bh;
+                bi.biPlanes = 1;
+                bi.biBitCount = 32;
+                bi.biCompression = BI_RGB;
+                let mut bits: *mut u8 = ptr::null_mut();
+                let bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+                if !bmp.is_null() && !bits.is_null() {
+                    let old = SelectObject(mem, bmp as HGDIOBJ);
+                    PatBlt(mem, 0, 0, bw, bh, 0x0000_0042); // BLACKNESS
+                    draw(mem);
+                    GdiFlush();
+                    let src = std::slice::from_raw_parts(bits as *const u32, (bw * bh) as usize);
+                    for (i, p) in src.iter().enumerate() {
+                        let r = (p >> 16) & 0xFF;
+                        let g = (p >> 8) & 0xFF;
+                        let b = p & 0xFF;
+                        // ClearType 的亚像素覆盖：取通道最大值会偏粗，三通道平均会偏细，按 mix 折中
+                        let mx = r.max(g).max(b) as f32;
+                        let av = ((r + g + b) / 3) as f32;
+                        big[i] = (mx * mix + av * (1.0 - mix)).round().clamp(0.0, 255.0) as u8;
+                    }
+                    SelectObject(mem, old);
+                }
+                if !bmp.is_null() {
+                    DeleteObject(bmp as HGDIOBJ);
+                }
+                DeleteDC(mem);
+            }
+            ReleaseDC(ptr::null_mut(), screen);
         }
-        SelectObject(mem, old);
-        DeleteObject(bmp as HGDIOBJ);
-        DeleteDC(mem);
-        ReleaseDC(ptr::null_mut(), screen);
     }
 
     let mut mask = vec![0u8; (w * h) as usize];
@@ -237,7 +260,14 @@ pub fn grab(x: i32, y: i32, w: i32, h: i32) -> Vec<u32> {
     }
     unsafe {
         let screen = GetDC(ptr::null_mut());
+        if screen.is_null() {
+            return out;
+        }
         let mem = CreateCompatibleDC(screen);
+        if mem.is_null() {
+            ReleaseDC(ptr::null_mut(), screen);
+            return out;
+        }
         let mut bi: BITMAPINFOHEADER = std::mem::zeroed();
         bi.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         bi.biWidth = w;
@@ -247,6 +277,14 @@ pub fn grab(x: i32, y: i32, w: i32, h: i32) -> Vec<u32> {
         bi.biCompression = BI_RGB;
         let mut bits: *mut u8 = ptr::null_mut();
         let bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+        if bmp.is_null() || bits.is_null() {
+            if !bmp.is_null() {
+                DeleteObject(bmp as HGDIOBJ);
+            }
+            DeleteDC(mem);
+            ReleaseDC(ptr::null_mut(), screen);
+            return out;
+        }
         let old = SelectObject(mem, bmp as HGDIOBJ);
         // SRCCOPY | CAPTUREBLT
         let ok = BitBlt(mem, 0, 0, w, h, screen, x, y, 0x00CC_0020 | 0x4000_0000);
