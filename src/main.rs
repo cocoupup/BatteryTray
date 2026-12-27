@@ -39,6 +39,9 @@ struct DevState {
     updated: u64,
     source: Option<(u16, u16)>,
     low_notified: bool,
+    /// 本轮充电在未满时见过充电态：设备充满后可能立刻把充电位清掉，靠它判断「充上来的」。
+    charge_seen: bool,
+    full_notified: bool,
 }
 
 impl DevState {
@@ -51,6 +54,8 @@ impl DevState {
             updated: 0,
             source: None,
             low_notified: false,
+            charge_seen: false,
+            full_notified: false,
         }
     }
 }
@@ -73,6 +78,9 @@ fn now_ms() -> u64 {
 const STALE_MS: u64 = 5 * 60 * 1000;
 const LOW_BATTERY_PERCENT: u8 = 20;
 const LOW_BATTERY_RESET_PERCENT: u8 = 25;
+const FULL_CHARGE_PERCENT: u8 = 100;
+/// 电量掉到这条线以下才算开始新一轮充电，避免在 99%/100% 之间抖动时反复提醒。
+const FULL_CHARGE_RESET_PERCENT: u8 = 95;
 
 fn is_stale(d: &DevState, now: u64) -> bool {
     d.level.is_some() && now.saturating_sub(d.updated) > STALE_MS
@@ -118,14 +126,57 @@ fn take_low_battery_alerts(s: &mut Snapshot, now: u64) -> Vec<LowBatteryAlert> {
         if level > LOW_BATTERY_PERCENT || d.low_notified {
             continue;
         }
-        let label = d.label.trim();
-        let name = if label.is_empty() || label == kind {
-            kind.to_string()
-        } else {
-            format!("{kind}（{label}）")
-        };
+        let name = device_display_name(d, kind);
         d.low_notified = true;
         alerts.push(LowBatteryAlert { name, level });
+    }
+    alerts
+}
+
+fn device_display_name(d: &DevState, kind: &str) -> String {
+    let label = d.label.trim();
+    if label.is_empty() || label == kind {
+        kind.to_string()
+    } else {
+        format!("{kind}（{label}）")
+    }
+}
+
+struct FullChargeAlert {
+    name: String,
+    level: u8,
+}
+
+/// 消费本轮的新充满电事件。一轮充电只提醒一次：设备充满后可能立刻把充电位清掉，
+/// 所以只要在未满时见过充电态就认；电量掉到 95% 以下或设备离线后才复位。
+fn take_full_charge_alerts(s: &mut Snapshot, now: u64) -> Vec<FullChargeAlert> {
+    let mut alerts = Vec::new();
+    for (slot, kind) in [(0, "键盘"), (1, "鼠标")] {
+        let d = device_mut(s, slot);
+        let Some(level) = d.level else {
+            d.charge_seen = false;
+            d.full_notified = false;
+            continue;
+        };
+        if !d.present
+            || is_stale(d, now)
+            || level < FULL_CHARGE_RESET_PERCENT
+            || (!d.charging && level < FULL_CHARGE_PERCENT)
+        {
+            d.charge_seen = false;
+            d.full_notified = false;
+            continue;
+        }
+        if d.charging && level < FULL_CHARGE_PERCENT {
+            d.charge_seen = true;
+        }
+        if level < FULL_CHARGE_PERCENT || d.full_notified || !d.charge_seen {
+            continue;
+        }
+        let name = device_display_name(d, kind);
+        d.full_notified = true;
+        d.charge_seen = false;
+        alerts.push(FullChargeAlert { name, level });
     }
     alerts
 }
@@ -182,6 +233,14 @@ fn show_low_battery_notification(message: &str) {
     show_notification("BatteryTray · 低电量提醒", message, NIIF_WARNING);
 }
 
+fn full_charge_message(alerts: &[FullChargeAlert]) -> String {
+    let devices: Vec<String> = alerts
+        .iter()
+        .map(|a| format!("{}已充满 {}%", a.name, a.level))
+        .collect();
+    format!("{}，可以拔掉充电线了。", devices.join("，"))
+}
+
 fn maybe_notify_low_battery() {
     let alerts = {
         let mut s = snap().lock().unwrap();
@@ -192,6 +251,23 @@ fn maybe_notify_low_battery() {
     }
     let message = low_battery_message(&alerts);
     show_low_battery_notification(&message);
+}
+
+fn maybe_notify_full_charge() {
+    let alerts = {
+        let mut s = snap().lock().unwrap();
+        take_full_charge_alerts(&mut s, now_ms())
+    };
+    if alerts.is_empty() {
+        return;
+    }
+    let message = full_charge_message(&alerts);
+    show_notification("BatteryTray · 充满提醒", &message, NIIF_INFO);
+}
+
+fn maybe_notify_battery_alerts() {
+    maybe_notify_low_battery();
+    maybe_notify_full_charge();
 }
 
 static SNAP: OnceLock<Mutex<Snapshot>> = OnceLock::new();
@@ -1752,7 +1828,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     if WM_TASKBAR_CREATED != 0 && msg == WM_TASKBAR_CREATED {
         add_tray();
         update_tray();
-        maybe_notify_low_battery();
+        maybe_notify_battery_alerts();
         return 0;
     }
     match msg {
@@ -1790,7 +1866,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_REFRESHED => {
             update_tray();
-            maybe_notify_low_battery();
+            maybe_notify_battery_alerts();
             if CARD_VISIBLE {
                 let a = CARD_ANCHOR;
                 show_card(a.0, a.1);
@@ -2163,7 +2239,7 @@ fn main() {
         load_state();
         refresh_once();
         update_tray();
-        maybe_notify_low_battery();
+        maybe_notify_battery_alerts();
 
         let (tx, rx): (Sender<Job>, Receiver<Job>) = channel();
         *TX.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(tx);
@@ -2287,6 +2363,72 @@ mod tests {
         assert_eq!(
             low_battery_message(&alerts),
             "键盘电量仅剩 15%，鼠标（G04）电量仅剩 18%，建议尽快充电。"
+        );
+    }
+
+    #[test]
+    fn full_charge_alert_fires_once_until_reset() {
+        let now = 1_000_000;
+        let mut s = Snapshot { kb: DevState::new("键盘"), ms: DevState::new("G04") };
+        s.ms.level = Some(99);
+        s.ms.present = true;
+        s.ms.charging = true;
+        s.ms.updated = now;
+
+        assert!(take_full_charge_alerts(&mut s, now).is_empty());
+        assert!(s.ms.charge_seen);
+
+        // 设备充满后可能立刻把充电位清掉，凭之前见过的充电态照样提醒
+        s.ms.level = Some(100);
+        s.ms.charging = false;
+        let alerts = take_full_charge_alerts(&mut s, now);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].name, "鼠标（G04）");
+        assert_eq!(alerts[0].level, 100);
+        assert!(take_full_charge_alerts(&mut s, now).is_empty());
+        assert!(take_full_charge_alerts(&mut s, now).is_empty());
+        assert!(s.ms.full_notified);
+
+        // 拔电掉到 99% 后复位，再充到 100% 会再提醒一次
+        s.ms.level = Some(99);
+        assert!(take_full_charge_alerts(&mut s, now).is_empty());
+        assert!(!s.ms.full_notified);
+        s.ms.charging = true;
+        assert!(take_full_charge_alerts(&mut s, now).is_empty());
+        s.ms.level = Some(100);
+        s.ms.charging = false;
+        assert_eq!(take_full_charge_alerts(&mut s, now).len(), 1);
+    }
+
+    #[test]
+    fn full_charge_alert_ignores_plugged_full_and_stale_devices() {
+        let now = 1_000_000;
+        let mut s = Snapshot { kb: DevState::new("键盘"), ms: DevState::new("鼠标") };
+        // 一直满电才插上充电线：没充过电，不提醒
+        s.kb.level = Some(100);
+        s.kb.present = true;
+        s.kb.charging = true;
+        s.kb.updated = now;
+        // 数据过期：不提醒
+        s.ms.level = Some(100);
+        s.ms.present = true;
+        s.ms.charge_seen = true;
+        s.ms.updated = now - STALE_MS - 1;
+
+        assert!(take_full_charge_alerts(&mut s, now).is_empty());
+        assert!(!s.kb.full_notified);
+        assert!(!s.ms.full_notified);
+    }
+
+    #[test]
+    fn full_charge_message_lists_both_devices() {
+        let alerts = vec![
+            FullChargeAlert { name: "键盘".to_string(), level: 100 },
+            FullChargeAlert { name: "鼠标（G04）".to_string(), level: 100 },
+        ];
+        assert_eq!(
+            full_charge_message(&alerts),
+            "键盘已充满 100%，鼠标（G04）已充满 100%，可以拔掉充电线了。"
         );
     }
 
